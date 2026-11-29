@@ -127,6 +127,7 @@ local CONFIG = {
     CombatOrbitYSpeed = 2.5,
     CombatOrbitJitter = 1.2,
     FlyPathJitter = 2.0,
+    FlySnapDist = 45,
     BringFocusRange = 60,
     BringZeroP     = 8000,
     BringZeroD     = 600,
@@ -1034,18 +1035,24 @@ local function isIgnoredSlotMob(mob)
     if not mob then return false end
     return getIgnoreSlotMob() == mob
 end
+State.MobNameIgnore = setmetatable({}, { __mode = "k" })
 local function isIgnoredMob(mob)
     if not mob then return true end
 
     if State.RuntimeIgnored[mob] then return true end
-    local n = mob.Name
-    if n == "Blank Buddy" then return true end
-    if n == "Player" then return true end
-    if isShadow(n) then return true end
-    local low = string.lower(n)
-    if string.find(low, "blank buddy", 1, true) or string.find(low, "blankbuddy", 1, true) then
-        return true
+    local nameCache = State.MobNameIgnore
+    local cached = nameCache[mob]
+    if cached == nil then
+        local n = mob.Name
+        cached = (n == "Blank Buddy") or (n == "Player") or isShadow(n)
+        if not cached then
+            local low = string.lower(n)
+            cached = string.find(low, "blank buddy", 1, true) ~= nil
+                or string.find(low, "blankbuddy", 1, true) ~= nil
+        end
+        nameCache[mob] = cached
     end
+    if cached then return true end
     if isIgnoredSlotMob(mob) then
 
         if Config.BringIgnoreSlot6 == true then return true end
@@ -1202,33 +1209,57 @@ local fastAttackLoop = (function()
         if not Character or not myHrp then continue end
         local hum = Character:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then continue end
-        local attackRange = Config.AttackRange or 380
-        local BladeHits = {}
-        local MobFolders = { workspace:FindFirstChild("Enemies"), workspace:FindFirstChild("Characters") }
-        for _, Mobs in ipairs(MobFolders) do
-            if not Mobs then continue end
-            if Mobs.Name == "Enemies" and not State.AutoFarm then continue end
-            if Mobs.Name == "Characters" and not Config.FastAttackPlayer then continue end
-            for _, Mob in ipairs(Mobs:GetChildren()) do
-                if Mob == Character or not Mob:IsA("Model") or isIgnoredMob(Mob) then continue end
-                local mobHrp = Mob:FindFirstChild('HumanoidRootPart')
-                local mobHum = Mob:FindFirstChild('Humanoid')
-                if mobHrp and mobHum and mobHum.Health > (Config.HealthMobThreshold or 0) then
-                    if (mobHrp.Position - myHrp.Position).Magnitude <= attackRange then
-                        BladeHits[#BladeHits + 1] = {Mob, mobHrp}
-                    end
-                end
-            end
-        end
         local Tool = Character:FindFirstChildOfClass('Tool')
-        if #BladeHits > 0 then
-            local isChop = Tool and string.find(string.lower(Tool.Name), "chop") ~= nil
-            if not Tool or (Tool and (
+        if Tool then
+            local isChop = string.find(string.lower(Tool.Name), "chop") ~= nil
+            if not (
                 Tool:GetAttribute('WeaponType') == 'Melee' or
                 Tool:GetAttribute('WeaponType') == 'Sword' or
                 isChop or
                 (Tool:GetAttribute('WeaponType') == 'Demon Fruit' and (Tool.Name == "Light-Light" or Tool.Name == "Ice-Ice"))
-            )) then
+            ) then continue end
+        end
+        local attackRange = Config.AttackRange or 380
+        local range2 = attackRange * attackRange
+        local myPos = myHrp.Position
+        local minHp = Config.HealthMobThreshold or 0
+        local scan = {}
+        local folders = {}
+        if State.AutoFarm then
+            local enemiesDir = State.EnemiesDir
+            if not (enemiesDir and enemiesDir.Parent == workspace) then
+                enemiesDir = workspace:FindFirstChild("Enemies")
+            end
+            folders[#folders + 1] = enemiesDir
+        end
+        if Config.FastAttackPlayer then
+            folders[#folders + 1] = workspace:FindFirstChild("Characters")
+        end
+        for _, Mobs in ipairs(folders) do
+            if not Mobs then continue end
+            for _, Mob in ipairs(Mobs:GetChildren()) do
+                if Mob == Character or not Mob:IsA("Model") or isIgnoredMob(Mob) then continue end
+                local mobHrp = Mob:FindFirstChild('HumanoidRootPart')
+                local mobHum = Mob:FindFirstChild('Humanoid')
+                if mobHrp and mobHum and mobHum.Health > minHp then
+                    local dx = mobHrp.Position.X - myPos.X
+                    local dy = mobHrp.Position.Y - myPos.Y
+                    local dz = mobHrp.Position.Z - myPos.Z
+                    local d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= range2 then
+                        scan[#scan + 1] = { Mob, mobHrp, d2 }
+                    end
+                end
+            end
+        end
+        if #scan == 0 then continue end
+        table.sort(scan, function(a, b) return a[3] < b[3] end)
+        local BladeHits = {}
+        local hitCount = math.min(#scan, 30)
+        for i = 1, hitCount do
+            BladeHits[i] = { scan[i][1], scan[i][2] }
+        end
+        do
                 local _Head = BladeHits[1][1]:FindFirstChild('Head') or BladeHits[1][2]
                 if _Head then
                     lastAttackTime = tick()
@@ -1262,19 +1293,18 @@ local fastAttackLoop = (function()
                     if Config.BypassFastAttack and remoteEvent then
                         task.spawn(function()
                             pcall(function()
-                                require(ReplicatedStorage.Modules.Net):RemoteEvent('RegisterHit', true)
+                                Net:RemoteEvent('RegisterHit', true)
                                 cloneref(remoteEvent):FireServer(
                                     string.gsub('RE/RegisterHit', '.', function(p)
                                         return string.char(bit32.bxor(string.byte(p), math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1))
                                     end),
-                                    bit32.bxor(remoteId + 909090, ReplicatedStorage.Modules.Net.seed:InvokeServer() * 2),
+                                    bit32.bxor(remoteId + 909090, Net.seed:InvokeServer() * 2),
                                     _Head, BladeHits
                                 )
                             end)
                         end)
                     end
                 end
-            end
         end
     end
 end)
@@ -2378,8 +2408,6 @@ local fruitM1SliderObj = nil
 local fruitM1MinCache = -1
 local fruitM1Loop = (function()
     LPH_ATTRIBUTES(VM(NONE))
-    local m1Combo     = 0
-    local m1ComboTime = 0
     local m1Rotate    = 0
     local m1ListCache      = {}
     local m1ListTime       = 0
@@ -2458,21 +2486,12 @@ local fruitM1Loop = (function()
             end
         end
         if #m1Targets > 0 then
-            local nowShot = tick()
-            if nowShot - m1ComboTime > 0.65 then m1Combo = 0 end
-            m1ComboTime = nowShot
             local total    = #m1Targets
             local maxShots = listedFruit and 1 or math.clamp(Config.M1MaxShots or 4, 1, 10)
             local shots    = math.min(maxShots, total)
             State.M1Shots  = shots
             for k = 1, shots do
-                local combo
-                if listedFruit then
-                    combo = 1
-                else
-                    m1Combo = (m1Combo >= 4) and 1 or (m1Combo + 1)
-                    combo = m1Combo
-                end
+                local combo = 1
                 local idx = ((m1Rotate + k - 1) % total) + 1
                 local t = m1Targets[idx]
                 local mhrp = t.hrp
@@ -3983,10 +4002,18 @@ task.spawn((function()
 end))
 local function callV4()
     if State.AutoFarm and not isTyping() then
+        local ch = player.Character
+        local re = ch and ch:FindFirstChild("RaceEnergy")
+        local rt = ch and ch:FindFirstChild("RaceTransformed")
+        if not re or not rt then return end
+        local okReady, ready = pcall(function()
+            return tonumber(re.Value) ~= nil and re.Value >= 1 and rt.Value ~= true
+        end)
+        if not okReady or not ready then return end
         local b = player:FindFirstChild("Backpack")
         local a = b and b:FindFirstChild("Awakening")
         local r = a and a:FindFirstChild("RemoteFunction")
-        if r then pcall(function() r:InvokeServer(true) end) end
+        if r then pcall(function() r:InvokeServer({ true }) end) end
     end
 end
 local function doBuffs()
@@ -4001,41 +4028,41 @@ end
 local startCardAuto, stopCardAuto, CARD_MODE_NAMES
 do
 local MATCH_RULES = {
-    [1]  = {"Unbreakable", {}},
-    [2]  = {"Fortress", {}},
-    [3]  = {"Lifesteal", {}},
-    [4]  = {"Armor", {}},
-    [5]  = {"Sniper", {}},
-    [6]  = {"HYPER!", {}},
-    [7]  = {"Fruit M1 Speed", {}},
-    [8]  = {"Fruit", {"Cooldown", "M1", "Meter", "Speed"}},
-    [9]  = {"Sword", {"Cooldown"}},
-    [10] = {"Melee", {"Cooldown"}},
-    [11] = {"Gun", {"Cooldown"}},
-    [12] = {"Defense", {}},
-    [13] = {"Race Meter", {}},
-    [14] = {"Fruit Meter", {}},
-    [15] = {"All Cooldowns", {}},
-    [16] = {"Fruit Cooldowns", {"(Z Skill)", "(X Skill)", "(C Skill)", "(V Skill)"}},
-    [17] = {"Sword Cooldowns", {"(Z Skill)", "(X Skill)"}},
-    [18] = {"Melee Cooldowns", {"(Z Skill)", "(X Skill)", "(C Skill)"}},
-    [19] = {"Gun Cooldowns", {"(Z Skill)", "(X Skill)"}},
-    [20] = {"Fruit Cooldown (Z Skill)", {}},
-    [21] = {"Fruit Cooldown (X Skill)", {}},
-    [22] = {"Fruit Cooldown (C Skill)", {}},
-    [23] = {"Fruit Cooldown (V Skill)", {}},
-    [24] = {"Sword Cooldown (Z Skill)", {}},
-    [25] = {"Sword Cooldown (X Skill)", {}},
-    [26] = {"Melee Cooldown (Z Skill)", {}},
-    [27] = {"Melee Cooldown (X Skill)", {}},
-    [28] = {"Melee Cooldown (C Skill)", {}},
-    [29] = {"Gun Cooldown (Z Skill)", {}},
-    [30] = {"Gun Cooldown (X Skill)", {}},
-    [31] = {"Overflow", {}},
-    [32] = {"Shadow", {}},
-    [33] = {"Size", {}},
-    [34] = {"Skyjumps", {}},
-    [35] = {"Healing Constructs", {}},
+    [1]  = {{"Unbreakable", "堅不可摧", "不可破壞"}, {}},
+    [2]  = {{"Fortress", "堅固", "堡壘"}, {}},
+    [3]  = {{"Lifesteal", "吸血"}, {}},
+    [4]  = {{"Armor", "護甲", "裝甲"}, {}},
+    [5]  = {{"Sniper", "狙擊"}, {}},
+    [6]  = {{"HYPER", "狂熱"}, {}},
+    [7]  = {{"Fruit M1 Speed", "果實M1速度", "果實 M1 速度", "果實M1", "果實 M1"}, {}},
+    [8]  = {{"Fruit", "果實"}, {"Cooldown", "M1", "Meter", "Speed", "冷卻", "計量", "速度"}},
+    [9]  = {{"Sword", "劍"}, {"Cooldown", "冷卻"}},
+    [10] = {{"Melee", "近戰", "格鬥"}, {"Cooldown", "冷卻"}},
+    [11] = {{"Gun", "槍"}, {"Cooldown", "冷卻"}},
+    [12] = {{"Defense", "防禦"}, {}},
+    [13] = {{"Race Meter", "種族計量", "種族能量"}, {}},
+    [14] = {{"Fruit Meter", "果實計量"}, {}},
+    [15] = {{"All Cooldowns", "所有冷卻", "全部冷卻"}, {}},
+    [16] = {{"Fruit Cooldowns", "果實冷卻", "果實技能冷卻"}, {"(Z Skill)", "(X Skill)", "(C Skill)", "(V Skill)", "Z 技能", "X 技能", "C 技能", "V 技能", "Z技能", "X技能", "C技能", "V技能"}},
+    [17] = {{"Sword Cooldowns", "劍冷卻", "劍技能冷卻"}, {"(Z Skill)", "(X Skill)", "Z 技能", "X 技能", "Z技能", "X技能"}},
+    [18] = {{"Melee Cooldowns", "近戰冷卻", "近戰技能冷卻"}, {"(Z Skill)", "(X Skill)", "(C Skill)", "Z 技能", "X 技能", "C 技能", "Z技能", "X技能", "C技能"}},
+    [19] = {{"Gun Cooldowns", "槍冷卻", "槍技能冷卻"}, {"(Z Skill)", "(X Skill)", "Z 技能", "X 技能", "Z技能", "X技能"}},
+    [20] = {{"Fruit Cooldown (Z Skill)", "果實冷卻 (Z", "果實冷卻(Z", "果實冷卻（Z"}, {}},
+    [21] = {{"Fruit Cooldown (X Skill)", "果實冷卻 (X", "果實冷卻(X", "果實冷卻（X"}, {}},
+    [22] = {{"Fruit Cooldown (C Skill)", "果實冷卻 (C", "果實冷卻(C", "果實冷卻（C"}, {}},
+    [23] = {{"Fruit Cooldown (V Skill)", "果實冷卻 (V", "果實冷卻(V", "果實冷卻（V"}, {}},
+    [24] = {{"Sword Cooldown (Z Skill)", "劍冷卻 (Z", "劍冷卻(Z", "劍冷卻（Z"}, {}},
+    [25] = {{"Sword Cooldown (X Skill)", "劍冷卻 (X", "劍冷卻(X", "劍冷卻（X"}, {}},
+    [26] = {{"Melee Cooldown (Z Skill)", "近戰冷卻 (Z", "近戰冷卻(Z", "近戰冷卻（Z", "格鬥冷卻 (Z", "格鬥冷卻(Z", "格鬥冷卻（Z"}, {}},
+    [27] = {{"Melee Cooldown (X Skill)", "近戰冷卻 (X", "近戰冷卻(X", "近戰冷卻（X", "格鬥冷卻 (X", "格鬥冷卻(X", "格鬥冷卻（X"}, {}},
+    [28] = {{"Melee Cooldown (C Skill)", "近戰冷卻 (C", "近戰冷卻(C", "近戰冷卻（C", "格鬥冷卻 (C", "格鬥冷卻(C", "格鬥冷卻（C"}, {}},
+    [29] = {{"Gun Cooldown (Z Skill)", "槍冷卻 (Z", "槍冷卻(Z", "槍冷卻（Z"}, {}},
+    [30] = {{"Gun Cooldown (X Skill)", "槍冷卻 (X", "槍冷卻(X", "槍冷卻（X"}, {}},
+    [31] = {{"Overflow", "溢出"}, {}},
+    [32] = {{"Shadow", "暗影"}, {}},
+    [33] = {{"Size", "體型", "大小"}, {}},
+    [34] = {{"Skyjumps", "空中跳躍", "空跳"}, {}},
+    [35] = {{"Healing Constructs", "治療構造", "治療"}, {}},
 }
 local MODES = {
     {name = "Melee",      priority = { 10, 6, 3, 4, 1, 2, 12, 31, 13, 15, 18, 26, 27, 28, 32, 34 }},
@@ -4187,10 +4214,20 @@ end)
 runtimeState.matchCard = (function(text)
     local order = {35,34,33,32,31,20,21,22,23,24,25,26,27,28,29,30,15,16,17,18,19,13,14,7,6,1,2,3,4,5,8,9,10,11,12}
     for _, index in ipairs(order) do
-        local rule, excluded = MATCH_RULES[index], false
-        if text:find(rule[1], 1, true) then
-            for _, ex in ipairs(rule[2]) do if text:find(ex, 1, true) then excluded = true; break end end
-            if not excluded then return index end
+        local rule = MATCH_RULES[index]
+        if rule then
+            local words = rule[1]
+            if type(words) == "string" then words = { words } end
+            for _, word in ipairs(words) do
+                if text:find(word, 1, true) then
+                    local excluded = false
+                    for _, ex in ipairs(rule[2]) do
+                        if text:find(ex, 1, true) then excluded = true; break end
+                    end
+                    if not excluded then return index end
+                    break
+                end
+            end
         end
     end
 end)
@@ -4206,7 +4243,8 @@ runtimeState.findCards = (function()
                         seen[root] = true
                         local name = label.Text:gsub("<[^>]+>", "")
                         local matched = runtimeState.matchCard(name)
-                        if matched then
+                        if matched == nil then matched = 0 end
+                        do
                             local chosen, binding, target
                             for _, obj in ipairs(root:GetDescendants()) do
                                 if obj:IsA("GuiButton") and runtimeState.onScreen(obj) and runtimeState.read(obj, "Interactable") ~= false then
@@ -6614,7 +6652,21 @@ local mainLoop = (function()
                             end
                         end
                     end
-                    flyTo(faceCFrame(targetPos, flyFocus), flySpeed, bossMode)
+                    local moveCF = faceCFrame(targetPos, flyFocus)
+                    local snapDist = tonumber(CONFIG.FlySnapDist) or 45
+                    if not castingSkill and not pyroActive and not bossMode
+                        and (hrp.Position - targetPos).Magnitude <= snapDist then
+                        if currentTween then pcall(function() currentTween:Cancel() end); currentTween = nil end
+                        pcall(function()
+                            hrp.CFrame = moveCF
+                            hrp.AssemblyLinearVelocity  = Vector3.zero
+                            hrp.AssemblyAngularVelocity = Vector3.zero
+                        end)
+                        lastFlyTarget = nil
+                        lastFlyDist   = nil
+                    else
+                        flyTo(moveCF, flySpeed, bossMode)
+                    end
                     lastTargetPos   = targetPos
                     lastTargetFocus = flyFocus
                     local prefix = targetIsProp and T("清障 ", "Clear prop ") or T("飛往目標: ", "Flying to: ")
