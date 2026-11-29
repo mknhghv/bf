@@ -128,6 +128,10 @@ local CONFIG = {
     CombatOrbitJitter = 1.2,
     FlyPathJitter = 2.0,
     FlySnapDist = 45,
+    FastAttackRange = 800,
+    StallSkipSec = 4,
+    V3Interval = 30,
+    HookDoubleAttack = true,
     BringFocusRange = 60,
     BringZeroP     = 8000,
     BringZeroD     = 600,
@@ -182,7 +186,6 @@ local Config = {
     NormalRange = 200,
     M1FruitEnabled = false,
     M1FruitDelay = 0,
-    M1NearestCount = 5,
     M1MaxShots = 4,
     M1MaxDist = 50,
     SuperFPSBoost = true,
@@ -424,23 +427,8 @@ end))
 local currentTween = nil
 local currentFlyCFrame = nil
 local flyHeartbeatConn = nil
-local lastPlatformCheckTime = 0
 local FLY_EASING_STYLE = Enum.EasingStyle.Linear
 local FLY_EASING_DIRECTION = Enum.EasingDirection.Out
-local function ensureNightVelocity()
-    local char = player and player.Character
-    if not char then return end
-    local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
-    if not head then return end
-    if not head:FindFirstChild("NightVelocity") then
-        local bv = Instance.new("BodyVelocity")
-        bv.Name = "NightVelocity"
-        bv.MaxForce = Vector3.new(40000, 40000, 40000)
-        bv.Velocity = Vector3.zero
-        bv.P = 1500
-        bv.Parent = head
-    end
-end
 local function removeNightVelocity()
     local char = player and player.Character
     if not char then return end
@@ -491,50 +479,6 @@ local function stopSteppedCanCollide()
     end
     steppedPartsCache = {}
     steppedCharCache = nil
-end
-local function startFlyHeartbeat()
-    LPH_ATTRIBUTES(VM(NONE))
-    if flyHeartbeatConn then return end
-    flyHeartbeatConn = RunService.Heartbeat:Connect(function()
-        if not currentFlyCFrame then return end
-        local char = player and player.Character
-        local curHrp = char and char:FindFirstChild("HumanoidRootPart")
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not curHrp or not hum or hum.Health <= 0 then return end
-        local curPos = curHrp.Position
-        if curHrp.AssemblyAngularVelocity.Magnitude > 0.05 then
-            curHrp.AssemblyAngularVelocity = Vector3.zero
-        end
-        local physicsState = Enum.HumanoidStateType.Physics
-        if hum:GetState() ~= physicsState then
-            hum:ChangeState(physicsState)
-        end
-        local now = os.clock()
-        if now - lastPlatformCheckTime >= 0.1 then
-            lastPlatformCheckTime = now
-            if hum.PlatformStand then hum.PlatformStand = false end
-            local head = char:FindFirstChild("Head") or curHrp
-            if head and not head:FindFirstChild("NightVelocity") then
-                ensureNightVelocity()
-            end
-        end
-        local targetPos = currentFlyCFrame.Position
-        local dist = (curPos - targetPos).Magnitude
-        if dist <= 14 then
-            if currentTween then currentTween:Cancel(); currentTween = nil end
-            return
-        end
-        if currentTween and currentTween.PlaybackState == Enum.PlaybackState.Playing then
-            if (currentTween.Instance.CFrame.Position - targetPos).Magnitude < 6 then
-                return
-            end
-        end
-        local tweenTime = math.max(dist / tweenSpeed(), 0.05)
-        if currentTween then currentTween:Cancel() end
-        local info = TweenInfo.new(tweenTime, FLY_EASING_STYLE, FLY_EASING_DIRECTION)
-        currentTween = TweenService:Create(curHrp, info, {CFrame = currentFlyCFrame})
-        currentTween:Play()
-    end)
 end
 local function stopFlyHeartbeat()
     if flyHeartbeatConn then
@@ -1187,6 +1131,8 @@ local function safeDelay(t, fn, ...)
     end
     return task.delay(t, fn, ...)
 end
+State.StallHp = setmetatable({}, { __mode = "k" })
+State.StallAt = setmetatable({}, { __mode = "k" })
 local fastAttackLoop = (function()
     LPH_ATTRIBUTES(VM(NONE))
     while scriptRunning do
@@ -1209,6 +1155,10 @@ local fastAttackLoop = (function()
         if not Character or not myHrp then continue end
         local hum = Character:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then continue end
+        local stunObj = Character:FindFirstChild("Stun")
+        if stunObj and (tonumber(stunObj.Value) or 0) > 0 then continue end
+        local busyObj = Character:FindFirstChild("Busy")
+        if busyObj and busyObj.Value then continue end
         local Tool = Character:FindFirstChildOfClass('Tool')
         if Tool then
             local isChop = string.find(string.lower(Tool.Name), "chop") ~= nil
@@ -1219,10 +1169,14 @@ local fastAttackLoop = (function()
                 (Tool:GetAttribute('WeaponType') == 'Demon Fruit' and (Tool.Name == "Light-Light" or Tool.Name == "Ice-Ice"))
             ) then continue end
         end
-        local attackRange = Config.AttackRange or 380
+        local attackRange = tonumber(CONFIG.FastAttackRange) or Config.AttackRange or 380
         local range2 = attackRange * attackRange
         local myPos = myHrp.Position
         local minHp = Config.HealthMobThreshold or 0
+        local nowStall = tick()
+        local stallWindow = tonumber(CONFIG.StallSkipSec) or 4
+        local stallHp = State.StallHp
+        local stallAt = State.StallAt
         local scan = {}
         local folders = {}
         if State.AutoFarm then
@@ -1242,6 +1196,13 @@ local fastAttackLoop = (function()
                 local mobHrp = Mob:FindFirstChild('HumanoidRootPart')
                 local mobHum = Mob:FindFirstChild('Humanoid')
                 if mobHrp and mobHum and mobHum.Health > minHp then
+                    local hpNow = mobHum.Health
+                    if stallHp[Mob] ~= hpNow then
+                        stallHp[Mob] = hpNow
+                        stallAt[Mob] = nowStall
+                    elseif nowStall - (stallAt[Mob] or nowStall) > stallWindow then
+                        continue
+                    end
                     local dx = mobHrp.Position.X - myPos.X
                     local dy = mobHrp.Position.Y - myPos.Y
                     local dz = mobHrp.Position.Z - myPos.Z
@@ -1311,6 +1272,35 @@ end)
 task.spawn(fastAttackLoop)
 if State.AutoFarm then
     enableQuantumAttack()
+end
+if CONFIG.HookDoubleAttack ~= false
+    and type(getgc) == "function" and type(hookfunction) == "function" then
+    task.spawn(function()
+        local okGc, gc = pcall(getgc, true)
+        if not okGc or type(gc) ~= "table" then return end
+        local seen = {}
+        local hooked = 0
+        for _, v in pairs(gc) do
+            if hooked >= 6 then break end
+            if type(v) == "function" and not seen[v] then
+                seen[v] = true
+                local okInfo, info = pcall(debug.getinfo, v)
+                if okInfo and info then
+                    local nm = info.name
+                    if nm == "Attack" or nm == "RegisterHit" then
+                        local okHook = pcall(function()
+                            hookfunction(v, function(...)
+                                lastAttackTime = 0
+                                return v(...)
+                            end)
+                        end)
+                        if okHook then hooked = hooked + 1 end
+                    end
+                end
+            end
+        end
+        State.HookedAttackCount = hooked
+    end)
 end
 local bringBodyPositions = {}
 local bringAnchorMob = nil
@@ -2404,8 +2394,7 @@ local function isListedFruit(name)
     if string.find(low, "t-rex", 1, true) then return true end
     return false
 end
-local fruitM1SliderObj = nil
-local fruitM1MinCache = -1
+
 local fruitM1Loop = (function()
     LPH_ATTRIBUTES(VM(NONE))
     local m1Rotate    = 0
@@ -2431,12 +2420,6 @@ local fruitM1Loop = (function()
             minDelay = 0.04
         end
         local m1GateDist = listedFruit and (Config.AttackRange or 250) or m1MaxDist
-        if fruitM1SliderObj and minDelay ~= fruitM1MinCache then
-            fruitM1MinCache = minDelay
-            pcall(function()
-                fruitM1SliderObj:SetMin(minDelay)
-            end)
-        end
         local clickDelay = Config.M1FruitDelay or 0
         if clickDelay < minDelay then
             clickDelay = minDelay
@@ -4022,7 +4005,11 @@ local function doBuffs()
         pcall(function() ReplicatedStorage.Remotes.CommF_:InvokeServer("Buso") end)
     end
     if State.AutoFarm then
-        pcall(function() ReplicatedStorage.Remotes.CommE:FireServer("ActivateAbility") end)
+        local nowV3 = tick()
+        if nowV3 - (State.V3At or 0) >= (tonumber(CONFIG.V3Interval) or 30) then
+            State.V3At = nowV3
+            pcall(function() ReplicatedStorage.Remotes.CommE:FireServer("ActivateAbility") end)
+        end
     end
 end
 local startCardAuto, stopCardAuto, CARD_MODE_NAMES
@@ -6114,6 +6101,7 @@ local mainLoop = (function()
 
         pcall(BossFloors.Refresh)
         if not character or not hrp or not humanoid or humanoid.Health <= 0 then
+            State.WasDead = true
             State.FindingNextFloor = false
             State.StatusText = T("等待角色重生...", "Waiting for respawn...")
             do
@@ -6129,6 +6117,19 @@ local mainLoop = (function()
             )
             end
             continue
+        end
+        if State.WasDead then
+            State.WasDead = false
+            enterRoomTime = 0
+            lastSeenTargetTime = tick() - 1
+            clearPhaseStart = 0
+            stuckSince = tick()
+            State.WideScan = false
+            State.FindingNextFloor = false
+            if currentTween then pcall(function() currentTween:Cancel() end); currentTween = nil end
+            currentFlyCFrame = nil
+            lastFlyTarget = nil
+            lastFlyDist = nil
         end
 
         do
@@ -6670,9 +6671,7 @@ local mainLoop = (function()
                     lastTargetPos   = targetPos
                     lastTargetFocus = flyFocus
                     local prefix = targetIsProp and T("清障 ", "Clear prop ") or T("飛往目標: ", "Flying to: ")
-                    local tag = (not targetIsProp and target == gatheredTarget) and T(" [聚怪優先]", " [gathered]") or ""
-                    local bringInfo = Config.BringMonsterEnabled and (State.BringInfo or "") or ""
-                    State.StatusText = prefix .. (target.Parent and target.Parent.Name or "?") .. tag .. bringInfo
+                    State.StatusText = prefix .. (target.Parent and target.Parent.Name or "?")
                 end
             elseif BossZero:Transitioning() then
                 State.FindingNextFloor = false
