@@ -106,7 +106,7 @@ local CONFIG = {
     BossDetectByName = true,
     EnterRoomWaitTime = 2.5,
     PyroWaitDist = 160,
-    PyroWaitTime = 2.0,
+    PyroWaitTime = 3.0,
     PyroRegap = 8,
     PyroDodgeSpeed = 600,
     PyroEquipGun = true,
@@ -6553,14 +6553,45 @@ local mainLoop = (function()
                     elseif pyroActive then
 
                         local prPos = target.CFrame.Position
-                        local away  = hrp and (hrp.Position - prPos) or Vector3.new(1, 0, 0)
-                        away = Vector3.new(away.X, 0, away.Z)
-                        if away.Magnitude < 1 then away = Vector3.new(1, 0, 0) end
-                        local side = away.Unit * (CONFIG.PyroWaitDist or 160)
+                        local need  = tonumber(CONFIG.PyroWaitDist) or 160
+                        local keepY = hrp and hrp.Position.Y or (prPos.Y + getAboveMonsterOffset())
+                        local dirX, dirZ = nil, nil
+                        local fmP = currentFloorModel
+                        if fmP then
+                            local okB, bcP, bsP = pcall(function() return fmP:GetBoundingBox() end)
+                            if okB and bcP and bsP then
+                                local cxP, czP = bcP.Position.X, bcP.Position.Z
+                                local mgP = tonumber(CONFIG.RoomMargin) or 40
+                                local hxP = math.max(bsP.X * 0.5 - mgP, 10)
+                                local hzP = math.max(bsP.Z * 0.5 - mgP, 10)
+                                local bestD, bestX, bestZ = -1, nil, nil
+                                for _, c in ipairs({
+                                    {cxP - hxP, czP - hzP}, {cxP + hxP, czP - hzP},
+                                    {cxP - hxP, czP + hzP}, {cxP + hxP, czP + hzP},
+                                }) do
+                                    local dxC, dzC = c[1] - prPos.X, c[2] - prPos.Z
+                                    local dC = dxC * dxC + dzC * dzC
+                                    if dC > bestD then bestD, bestX, bestZ = dC, c[1], c[2] end
+                                end
+                                if bestX then
+                                    local dxC, dzC = bestX - prPos.X, bestZ - prPos.Z
+                                    local mC = math.sqrt(dxC * dxC + dzC * dzC)
+                                    if mC > 0.5 then
+                                        dirX, dirZ = dxC / mC, dzC / mC
+                                    end
+                                end
+                            end
+                        end
+                        if not dirX then
+                            local away = hrp and (hrp.Position - prPos) or Vector3.new(1, 0, 0)
+                            away = Vector3.new(away.X, 0, away.Z)
+                            if away.Magnitude < 1 then away = Vector3.new(1, 0, 0) end
+                            dirX, dirZ = away.Unit.X, away.Unit.Z
+                        end
                         targetPos = Vector3.new(
-                            prPos.X + side.X,
-                            prPos.Y + getAboveMonsterOffset(),
-                            prPos.Z + side.Z
+                            prPos.X + dirX * need,
+                            keepY,
+                            prPos.Z + dirZ * need
                         )
                     elseif bossMode then
                         local bossModel = target.Parent
