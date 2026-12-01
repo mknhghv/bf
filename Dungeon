@@ -59,6 +59,34 @@ local hrp = character:WaitForChild("HumanoidRootPart")
 local humanoid = character:WaitForChild("Humanoid")
 local PlayerGui = player:WaitForChild("PlayerGui", 10)
 local isMobileDevice = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+-- ===== 啟動時清理前次執行殘留的角色物理修改 =====
+pcall(function()
+    local c = character
+    if not c then return end
+    local r = c:FindFirstChild("HumanoidRootPart")
+    local hd = c:FindFirstChild("Head")
+    local h = c:FindFirstChildOfClass("Humanoid")
+    if r then
+        local fv = r:FindFirstChild("FlyVelocity"); if fv then fv:Destroy() end
+        local pc = r:FindFirstChild("PadBodyClip"); if pc then pc:Destroy() end
+        r.AssemblyLinearVelocity  = Vector3.zero
+        r.AssemblyAngularVelocity = Vector3.zero
+    end
+    if hd then
+        local nv = hd:FindFirstChild("NightVelocity"); if nv then nv:Destroy() end
+    end
+    for _, part in ipairs(c:GetDescendants()) do
+        if part:IsA("BasePart") and not part.CanCollide then
+            part.CanCollide = (part.Name ~= "HumanoidRootPart")
+        end
+    end
+    if h and h.Health > 0 then
+        h.PlatformStand = false
+        if h:GetState() == Enum.HumanoidStateType.Physics then
+            h:ChangeState(Enum.HumanoidStateType.Running)
+        end
+    end
+end)
 if not LPH_OBFUSCATED then
     function LPH_ASSUME(expression, expected) return expression end
     function LPH_OPAQUE(bool) return bool end
@@ -121,7 +149,7 @@ local CONFIG = {
     BringInterval = 0.01,
     BringOwnerRetry = 0.5,
     FlyMinTweenTime = 0.12,
-    CombatOrbitRadius = 10,
+    CombatOrbitRadius = 4,
     CombatOrbitSpeed = 1.6,
     CombatOrbitYBob = 0.5,
     CombatOrbitYSpeed = 2.5,
@@ -133,7 +161,7 @@ local CONFIG = {
     V3Interval = 30,
     HookDoubleAttack = true,
     BringFocusRange = 60,
-    BringZeroP     = 8000,
+    BringZeroP     = 25000,
     BringZeroD     = 600,
     BringSpread    = 0,
     BringTick      = 0.05,
@@ -147,7 +175,7 @@ local CONFIG = {
     BringYBand     = 450,
     BringYFlat     = 200,
     BringPullStep  = 120,
-    BringLockDist  = 24,
+    BringLockDist  = 8,
     BringLockP     = 3000,
     BringYank      = true,
     BringYankDist  = 14,
@@ -163,7 +191,7 @@ local CONFIG = {
     BringFarDrag   = 0,
     BringStuckTime = 0.9,
     BringStuckDist = 26,
-    BringMaxSpeed  = 200,
+    BringMaxSpeed  = 300,
     BringBrakeDist = 100,
     BringBrakeMinSpeed = 30,
     BringUnanchor  = true,
@@ -187,7 +215,7 @@ local Config = {
     M1FruitEnabled = false,
     M1FruitDelay = 0,
     M1MaxShots = 4,
-    M1MaxDist = 50,
+    M1MaxDist = 18,
     SuperFPSBoost = true,
     OneShotEnabled = false,
     OneShotMode = "fruit",
@@ -536,6 +564,7 @@ local function flyTo(targetCFrame, customSpeed, snapByTime)
     end)
 end
 local function stopFly()
+    local hadFly = (currentTween ~= nil)
     if currentTween then pcall(function() currentTween:Cancel() end); currentTween = nil end
     currentFlyCFrame = nil
     local char2 = player and player.Character
@@ -543,13 +572,21 @@ local function stopFly()
     pcall(function()
         if root2 then
             local flyBv = root2:FindFirstChild("FlyVelocity")
-            if flyBv then flyBv:Destroy() end
+            if flyBv then flyBv:Destroy(); hadFly = true end
         end
     end)
-
     pcall(removeNightVelocity)
+    local hum2 = char2 and char2:FindFirstChildOfClass("Humanoid")
+    local wasPhysics = false
     pcall(function()
-        local hum2 = char2 and char2:FindFirstChildOfClass("Humanoid")
+        if hum2 then
+            wasPhysics = (hum2:GetState() == Enum.HumanoidStateType.Physics) or hum2.PlatformStand == true
+        end
+    end)
+    -- 沒有飛行殘留就不要動速度：主迴圈每 0.15s 呼叫一次，
+    -- 若每次都把 AssemblyLinearVelocity 歸零，角色會永遠無法加速下落（緩緩飄落）
+    if not hadFly and not wasPhysics then return end
+    pcall(function()
         if hum2 then
             hum2.PlatformStand = false
             if hum2:GetState() == Enum.HumanoidStateType.Physics then
@@ -600,6 +637,12 @@ end
 end)()
 local function ensureFlyVelocity()
     if not hrp then return end
+    -- 沒在自動農場或跟隨玩家時，不要建立懸浮約束（否則關閉功能後會持續抵消重力）
+    if not State.AutoFarm and not followingPlayerNow then
+        local exist = hrp:FindFirstChild("FlyVelocity")
+        if exist then exist:Destroy() end
+        return
+    end
     local flyBv = hrp:FindFirstChild("FlyVelocity")
     if not flyBv then
         flyBv = Instance.new("BodyVelocity")
@@ -1315,6 +1358,18 @@ local function isLocalNetworkOwner(part)
     end
     return true
 end
+-- [A1] SetNetworkOwner can only be called from the server; skip the call when
+-- CanSetNetworkOwnership() is false (cached per part) to avoid error spam.
+local ownerAllowedCache = setmetatable({}, { __mode = "k" })
+local function canSetOwner(part)
+    if not part then return false end
+    local cached = ownerAllowedCache[part]
+    if cached ~= nil then return cached end
+    local ok, v = pcall(function() return part:CanSetNetworkOwnership() end)
+    cached = (ok and v == true)
+    ownerAllowedCache[part] = cached
+    return cached
+end
 local cleanBringBodyPos = (function(mob)
     LPH_ATTRIBUTES(VM(NONE))
     local bp = bringBodyPositions[mob]
@@ -1415,15 +1470,28 @@ local mobModels = (function(folder)
     walk(folder, 0)
     return out
 end)
+-- [A4] Cache workspace direct-child folder lookups (getLiveMobs runs every 0.08s
+--      and used to do 3 string-based FindFirstChild calls each time).
+local _mobFolderCache = { at = 0, enemies = nil, boss = nil, chars = nil }
+local function getMobFolders()
+    local nowF = os.clock()
+    local e, b, c = _mobFolderCache.enemies, _mobFolderCache.boss, _mobFolderCache.chars
+    if (nowF - _mobFolderCache.at > 1.0) or (e == nil) or (e.Parent ~= workspace) then
+        _mobFolderCache.at = nowF
+        e = workspace:FindFirstChild("Enemies")
+        b = workspace:FindFirstChild("Boss")
+        c = workspace:FindFirstChild("Characters")
+        _mobFolderCache.enemies, _mobFolderCache.boss, _mobFolderCache.chars = e, b, c
+    end
+    return e, b, c
+end
 
 local getLiveMobs = (function(myPos, range)
     LPH_ATTRIBUTES(VM(NONE))
     local folders = {}
-    local enemies = workspace:FindFirstChild("Enemies")
+    local enemies, boss, chars = getMobFolders()
     if enemies then folders[#folders + 1] = enemies end
-    local boss = workspace:FindFirstChild("Boss")
     if boss then folders[#folders + 1] = boss end
-    local chars = workspace:FindFirstChild("Characters")
     if chars and CONFIG.BringScanCharacters ~= false then folders[#folders + 1] = chars end
     local list = {}
     for _, folder in ipairs(folders) do
@@ -1451,9 +1519,8 @@ local getMobBelowPlayer = (function(myPos, threshold)
     LPH_ATTRIBUTES(VM(NONE))
     threshold = threshold or 12
     local folders = {}
-    local enemies0 = workspace:FindFirstChild("Enemies")
+    local enemies0, boss0 = getMobFolders()
     if enemies0 then folders[#folders + 1] = enemies0 end
-    local boss0 = workspace:FindFirstChild("Boss")
     if boss0 then folders[#folders + 1] = boss0 end
     local best, bestDist = nil, threshold
     for _, folder in ipairs(folders) do
@@ -1473,6 +1540,47 @@ local getMobBelowPlayer = (function(myPos, threshold)
     end
     return best
 end)
+-- [A2] Hoist the two per-tick closures out of applyToMob into named functions.
+--      Statements and their order are unchanged; only closure allocation is gone.
+local function applyMobMotion(mhrp, bp, isLocked, maxSpeed, center, pos, mag, targetPos)
+    mhrp.AssemblyAngularVelocity = Vector3.zero
+    if isLocked then
+        if mag <= 1.5 then
+            mhrp.AssemblyLinearVelocity = Vector3.zero
+        else
+            local v = mhrp.AssemblyLinearVelocity
+            if v.Magnitude > maxSpeed then
+                mhrp.AssemblyLinearVelocity = v.Unit * maxSpeed
+            end
+        end
+    else
+        if mag > 450 then
+            local dxp, dyp, dzp = center.X - pos.X, center.Y - pos.Y, center.Z - pos.Z
+            local dp = math.sqrt(dxp*dxp + dyp*dyp + dzp*dzp)
+            if dp > 0.5 then
+                local sp = math.min(maxSpeed * 0.6, dp * 3)
+                mhrp.AssemblyLinearVelocity = Vector3.new(
+                    dxp / dp * sp, dyp / dp * sp, dzp / dp * sp)
+            end
+        else
+            local capSpeed = maxSpeed
+            local brakeDist = tonumber(CONFIG.BringBrakeDist) or 100
+            if mag < brakeDist then
+                capSpeed = math.max(maxSpeed * (mag / brakeDist), tonumber(CONFIG.BringBrakeMinSpeed) or 30)
+            end
+            local v = mhrp.AssemblyLinearVelocity
+            if v.Magnitude > capSpeed then
+                mhrp.AssemblyLinearVelocity = v.Unit * capSpeed
+            end
+        end
+    end
+    bp.Position = targetPos
+end
+local function applyMobWalkSpeed(mob, mobHum, mhrp)
+    local hum = mobHum[mob] or mob:FindFirstChildOfClass("Humanoid")
+    mobHum[mob] = hum
+    if hum and hum.WalkSpeed ~= 0 then hum.WalkSpeed = 0 end
+end
 local bringMonsterLoop = (function()
     return function()
         LPH_ATTRIBUTES(VM(NONE))
@@ -1481,13 +1589,13 @@ local bringMonsterLoop = (function()
         local SCAN_EVERY  = tonumber(CONFIG.BringScanInterval) or 0.15
         local SPREAD      = tonumber(CONFIG.BringSpread) or 0
         local PULL_STEP   = tonumber(CONFIG.BringPullStep) or 120
-        local P_CONST     = tonumber(CONFIG.BringZeroP) or 8000
+        local P_CONST     = tonumber(CONFIG.BringZeroP) or 25000
         local D_CONST     = tonumber(CONFIG.BringZeroD) or 600
         local LOCK_P      = tonumber(CONFIG.BringLockP) or 8000
-        local LOCK_DIST   = tonumber(CONFIG.BringLockDist) or 24
+        local LOCK_DIST   = tonumber(CONFIG.BringLockDist) or 8
         local Y_FLAT      = tonumber(CONFIG.BringYFlat) or 200
         local Y_BAND      = tonumber(CONFIG.BringYBand) or 450
-        local MAX_SPEED   = tonumber(CONFIG.BringMaxSpeed) or 200
+        local MAX_SPEED   = tonumber(CONFIG.BringMaxSpeed) or 300
         local YANK_DIST   = tonumber(CONFIG.BringYankDist) or 14
         local YANK_STEP   = tonumber(CONFIG.BringYankStep) or 40
         local FAR_DRAG    = tonumber(CONFIG.BringFarDrag) or 0
@@ -1760,7 +1868,9 @@ local bringMonsterLoop = (function()
                             else
                                 mhrp.Anchored = false
                             end
-                            mhrp:SetNetworkOwner(player)
+                            if canSetOwner(mhrp) then
+                                mhrp:SetNetworkOwner(player)
+                            end
                         end)
                     end
                 end
@@ -1812,50 +1922,10 @@ local bringMonsterLoop = (function()
                 end
             end
             mobLastD[mob] = mag
-            pcall(function()
-                mhrp.AssemblyAngularVelocity = Vector3.zero
-
-                if bringLocked[mob] then
-
-                    if mag <= 1.5 then
-                        mhrp.AssemblyLinearVelocity = Vector3.zero
-                    else
-                        local v = mhrp.AssemblyLinearVelocity
-                        if v.Magnitude > MAX_SPEED then
-                            mhrp.AssemblyLinearVelocity = v.Unit * MAX_SPEED
-                        end
-                    end
-                else
-
-                    if mag > 450 then
-                        local dxp, dyp, dzp = center.X - pos.X, center.Y - pos.Y, center.Z - pos.Z
-                        local dp = math.sqrt(dxp*dxp + dyp*dyp + dzp*dzp)
-                        if dp > 0.5 then
-                            local sp = math.min(MAX_SPEED * 0.6, dp * 3)
-                            mhrp.AssemblyLinearVelocity = Vector3.new(
-                                dxp / dp * sp, dyp / dp * sp, dzp / dp * sp)
-                        end
-                    else
-                        local capSpeed = MAX_SPEED
-                        local brakeDist = tonumber(CONFIG.BringBrakeDist) or 100
-                        if mag < brakeDist then
-                            capSpeed = math.max(MAX_SPEED * (mag / brakeDist), tonumber(CONFIG.BringBrakeMinSpeed) or 30)
-                        end
-                        local v = mhrp.AssemblyLinearVelocity
-                        if v.Magnitude > capSpeed then
-                            mhrp.AssemblyLinearVelocity = v.Unit * capSpeed
-                        end
-                    end
-                end
-                bp.Position = targetPos
-            end)
+            pcall(applyMobMotion, mhrp, bp, bringLocked[mob] == true, MAX_SPEED, center, pos, mag, targetPos)
             if fresh or (now - (mobWalkAt[mob] or 0) >= 0.5) then
                 mobWalkAt[mob] = now
-                pcall(function()
-                    local hum = mobHum[mob] or mob:FindFirstChildOfClass("Humanoid")
-                    mobHum[mob] = hum
-                    if hum and hum.WalkSpeed ~= 0 then hum.WalkSpeed = 0 end
-                end)
+                pcall(applyMobWalkSpeed, mob, mobHum, mhrp)
             end
             if anch and UNANCHOR and owned then
                 pcall(function()
@@ -2059,7 +2129,7 @@ local bringMonsterLoop = (function()
                             local entry = mobs[i]
                             local hrp2 = entry.hrp
 
-                            if hrp2 and hrp2.Parent and (entry.dist or 0) <= 1400 then
+                            if hrp2 and hrp2.Parent and (entry.dist or 0) <= 1400 and canSetOwner(hrp2) then
                                 pcall(function()
                                     if typeof(isnetworkowner) == "function" and isnetworkowner(hrp2) then
                                         return
@@ -2402,7 +2472,7 @@ local fruitM1Loop = (function()
     local m1ListTime       = 0
     local M1_SCAN_INTERVAL = 0.1
     while scriptRunning do
-        local m1MaxDist = math.clamp(Config.M1MaxDist or 50, 8, Config.AttackRange or 250)
+        local m1MaxDist = math.clamp(Config.M1MaxDist or 18, 8, Config.AttackRange or 250)
         local Character = player.Character
         local hrp = Character and Character:FindFirstChild('HumanoidRootPart')
         local activeFruit = nil
@@ -5518,7 +5588,79 @@ end, true)
 oneShotToggleObj = addToggle("One Shot", function() return Config.OneShotEnabled end, function(v) Config.OneShotEnabled = v end)
 addToggle("聚怪", function() return Config.BringMonsterEnabled end, function(v) Config.BringMonsterEnabled = v SaveSettings() end)
 addToggle("自動完成地下城", function() return State.AutoFarm end, function(v) State.AutoFarm = v end, function(v)
-    if v then enableQuantumAttack() else disableQuantumAttack() end
+    if v then
+        enableQuantumAttack()
+        if State.FlyWatchdog then pcall(task.cancel, State.FlyWatchdog); State.FlyWatchdog = nil end
+    else
+        disableQuantumAttack()
+        -- ===== 還原角色物理（原本完全沒做，導致關閉後下落變慢）=====
+        pcall(stopFly)
+        pcall(function() if type(stopSteppedCanCollide) == "function" then stopSteppedCanCollide() end end)
+        pcall(function()
+            local c = player and player.Character
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            local hd = c and c:FindFirstChild("Head")
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            -- 銷毀所有殘留的力學約束（FlyVelocity 是無限力 BodyVelocity，會抵消重力）
+            if r then
+                for _, n in ipairs({ "FlyVelocity", "PadBodyClip" }) do
+                    local o = r:FindFirstChild(n)
+                    if o then o:Destroy() end
+                end
+                r.AssemblyLinearVelocity  = Vector3.zero
+                r.AssemblyAngularVelocity = Vector3.zero
+            end
+            if hd then
+                local nv = hd:FindFirstChild("NightVelocity")
+                if nv then nv:Destroy() end
+            end
+            -- 還原碰撞（startSteppedCanCollide 會把角色所有部件設成 CanCollide=false）
+            if c then
+                for _, part in ipairs(c:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        part.CanCollide = (part.Name ~= "HumanoidRootPart")
+                    end
+                end
+            end
+            -- 還原 Humanoid 狀態
+            if h and h.Health > 0 then
+                h.PlatformStand = false
+                if h:GetState() == Enum.HumanoidStateType.Physics then
+                    h:ChangeState(Enum.HumanoidStateType.Running)
+                end
+            end
+        end)
+        -- ===== 持續看守：AutoFarm 關著期間，每 0.2s 清掉任何被主迴圈重建的懸浮約束 =====
+        if State.FlyWatchdog then pcall(task.cancel, State.FlyWatchdog) end
+        State.FlyWatchdog = task.spawn(function()
+            while scriptRunning and not State.AutoFarm do
+                pcall(function()
+                    local c = player and player.Character
+                    local r = c and c:FindFirstChild("HumanoidRootPart")
+                    local hd = c and c:FindFirstChild("Head")
+                    local h = c and c:FindFirstChildOfClass("Humanoid")
+                    if r then
+                        local fv = r:FindFirstChild("FlyVelocity")
+                        if fv then fv:Destroy() end
+                        local pc = r:FindFirstChild("PadBodyClip")
+                        if pc then pc:Destroy() end
+                    end
+                    if hd then
+                        local nv = hd:FindFirstChild("NightVelocity")
+                        if nv then nv:Destroy() end
+                    end
+                    if h and h.Health > 0 then
+                        if h.PlatformStand then h.PlatformStand = false end
+                        if h:GetState() == Enum.HumanoidStateType.Physics then
+                            h:ChangeState(Enum.HumanoidStateType.Running)
+                        end
+                    end
+                end)
+                task.wait(0.2)
+            end
+            State.FlyWatchdog = nil
+        end)
+    end
 end)
 addToggle("超級fps提升", function() return Config.SuperFPSBoost ~= false end, function(v) Config.SuperFPSBoost = v end, function(v)
     if v then
@@ -6019,7 +6161,7 @@ local mainLoop = (function()
     local lastTargetFocus = nil
     local wideScanTarget = nil
     local wideScanTime = 0
-    local ORBIT_RADIUS  = CONFIG.CombatOrbitRadius or 3
+    local ORBIT_RADIUS  = CONFIG.CombatOrbitRadius or 4
     local ORBIT_SPEED   = CONFIG.CombatOrbitSpeed or 1.6
     local orbitAngle    = math.random() * math.pi * 2
     local orbitLastTick = os.clock()
