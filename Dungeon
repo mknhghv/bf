@@ -934,7 +934,7 @@ local function autoEquipOneShotFruit()
     if not hum or hum.Health <= 0 then return false end
     local fruit = getM1FruitTool()
     if not fruit or not isOneShotFruit(fruit.Name) then return false end
-    local equipped = hum:FindFirstChildOfClass("Tool")
+    local equipped = char:FindFirstChildOfClass("Tool")
     if equipped == fruit then return true end
     pcall(function()
         hum:EquipTool(fruit)
@@ -953,13 +953,17 @@ local equipByType = (function(toolType)
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then return end
     local backpack = player:FindFirstChild("Backpack")
-    if not backpack then return end
-    for _, tool in ipairs(backpack:GetChildren()) do
-        if tool:IsA("Tool") and tool.ToolTip == toolType then
-            pcall(function()
-                hum:EquipTool(tool)
-            end)
-            break
+    for _, container in ipairs({ char, backpack }) do
+        if container then
+            for _, tool in ipairs(container:GetChildren()) do
+                if tool:IsA("Tool")
+                    and (tool.ToolTip == toolType or tool:GetAttribute("WeaponType") == toolType) then
+                    pcall(function()
+                        hum:EquipTool(tool)
+                    end)
+                    return
+                end
+            end
         end
     end
 end)
@@ -981,8 +985,9 @@ local monitorCurrentTool = (function()
                 if not char then return end
                 local hum = char:FindFirstChildOfClass("Humanoid")
                 if not hum or hum.Health <= 0 then return end
-                local tool = hum:FindFirstChildOfClass("Tool")
-                if not tool or tool.ToolTip ~= _G.AutoEquip_SelectedType then
+                local tool = char:FindFirstChildOfClass("Tool")
+                if not tool or (tool.ToolTip ~= _G.AutoEquip_SelectedType
+                    and tool:GetAttribute("WeaponType") ~= _G.AutoEquip_SelectedType) then
                     equipByType(_G.AutoEquip_SelectedType)
                 end
             end)
@@ -6102,22 +6107,23 @@ do
     local SupportsAssemblyVelocity = pcall(function()
         return workspace.Terrain.AssemblyLinearVelocity ~= nil
     end)
+    -- [C1] This runs on every Heartbeat while AutoFarm is on. The original body
+    -- allocated two to four closures per BasePart per frame (~7k closures/sec).
+    -- A single pcall around the loop performs exactly the same property writes.
     local freezePlayerPhysics = (function(char)
         if not char then return end
-        for _, part in ipairs(char:GetChildren()) do
-            if part:IsA("BasePart") then
-                pcall(function()
+        pcall(function()
+            for _, part in ipairs(char:GetChildren()) do
+                if part:IsA("BasePart") then
                     part.Velocity = BringZero
                     part.RotVelocity = BringZero
-                end)
-                if SupportsAssemblyVelocity then
-                    pcall(function()
+                    if SupportsAssemblyVelocity then
                         part.AssemblyLinearVelocity  = BringZero
                         part.AssemblyAngularVelocity = BringZero
-                    end)
+                    end
                 end
             end
-        end
+        end)
     end)
     local _heartbeatFreeze = (function()
         if State.AutoFarm and character and hrp and humanoid and humanoid.Health > 0 then
@@ -6548,7 +6554,7 @@ local mainLoop = (function()
                 local chG = player and player.Character
                 local humG = chG and chG:FindFirstChildOfClass("Humanoid")
                 if humG then
-                    local curG = humG:FindFirstChildOfClass("Tool")
+                    local curG = chG:FindFirstChildOfClass("Tool")
                     if not (curG ~= nil and curG.Name == "Dragonstorm") then
                         local bpG = player:FindFirstChild("Backpack")
                         local toolG = (bpG and bpG:FindFirstChild("Dragonstorm"))
