@@ -201,12 +201,22 @@ local CONFIG = {
     BringHoldShift = 12,
     BringUnifyY    = true,
     BringPauseOnBoss = true,
+    BringNeverRelease = true,
+    OSFallbackAfter = 6,
+    OSFallbackFor = 8,
+    LowPowerMode = "auto",
+    FlowFPS = 40,
+    MobileFlowFPS = 15,
+    MobileFlowDots = 10,
+    FreezeFPS = 60,
+    MobileFreezeFPS = 20,
 }
 local Config = {
     FastAttackMob = false,
     FastAttackPlayer = false,
     FastAttackDelay = 0,
     BypassFastAttack = true,
+    AttackMode = "normal",
     AttackRange = 200,
     HealthMobThreshold = 0,
     SuperRange = false,
@@ -274,6 +284,9 @@ local TRANSLATIONS = {
     ["關閉相機震動"] = "Disable Camera Shake",
     ["快速模式"] = "Fast Mode",
     ["裝備類型"] = "Equip Type",
+    ["攻擊模式"] = "Attack Mode",
+    ["正常"] = "Normal",
+    ["繞過攻擊"] = "Bypass attack",
     ["卡片模式"] = "Card Mode",
     ["果實 M1 延遲"] = "Fruit M1 Delay",
     ["龍炮延遲"] = "Dragon Gun Delay",
@@ -353,6 +366,7 @@ local function SaveSettings()
         if not isfolder(FOLDER) then makefolder(FOLDER) end
         local dataToSave = {
             FastAttackMob = Config.FastAttackMob,
+            AttackMode = Config.AttackMode,
             AboveMonsterOffset = CONFIG.AboveMonsterOffset,
             M1FruitEnabled = Config.M1FruitEnabled,
             OneShotEnabled = Config.OneShotEnabled,
@@ -390,6 +404,9 @@ local function LoadSettings()
             local decoded = HttpService:JSONDecode(readfile(settingsPath))
             if decoded then
                 if decoded.FastAttackMob ~= nil then Config.FastAttackMob = decoded.FastAttackMob end
+                if decoded.AttackMode ~= nil then
+                    Config.AttackMode = (tostring(decoded.AttackMode) == "bypass") and "bypass" or "normal"
+                end
                 if decoded.AboveMonsterOffset ~= nil then CONFIG.AboveMonsterOffset = decoded.AboveMonsterOffset end
                 if decoded.M1FruitEnabled ~= nil then Config.M1FruitEnabled = decoded.M1FruitEnabled end
                 if decoded.OneShotEnabled ~= nil then Config.OneShotEnabled = decoded.OneShotEnabled end
@@ -800,6 +817,28 @@ function BossFloors.IsBoss(lv)
     end
     return ONE_SHOT_LEVELS[lv] == true
 end
+function BossFloors.FindAliveBoss(hrp)
+    local best, bestD = nil, math.huge
+    local myPos = hrp and hrp.Position
+    local folders = { workspace:FindFirstChild("Enemies"), workspace:FindFirstChild("Boss") }
+    for _, folder in ipairs(folders) do
+        if folder then
+            for _, e in ipairs(folder:GetChildren()) do
+                if e:IsA("Model") and not e.Name:lower():find("blank") then
+                    if e:GetAttribute("IsBoss") == true or e:GetAttribute("RaidBoss") == true then
+                        local hum = e:FindFirstChildOfClass("Humanoid")
+                        local ehrp = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                        if hum and hum.Health > 0 and ehrp then
+                            local d = myPos and (ehrp.Position - myPos).Magnitude or 0
+                            if d < bestD then best, bestD = e, d end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestD
+end
 local BOSS_M1_GRACE_LEVELS = {
     [5]  = true,
     [10] = true,
@@ -1027,6 +1066,59 @@ local function isIgnoredSlotMob(mob)
     if not mob then return false end
     return getIgnoreSlotMob() == mob
 end
+State.LowPowerCache = nil
+State.LowPowerAt    = 0
+State.isLowPower = (function()
+    local function probe()
+        local uis = UserInputService
+        local exName = ""
+        pcall(function()
+            if type(identifyexecutor) ~= "function" then return end
+            local a, b = identifyexecutor()
+            local n = a or b
+            if type(n) == "string" then exName = string.lower(n) end
+        end)
+        if exName ~= "" then
+            for _, k in ipairs({
+                "delta", "fluxus", "arceus", "hydrogen", "codex", "krnl",
+                "vega", "trigon", "evon", "apple", "nebula", "cyber", "sirhurt",
+            }) do
+                if string.find(exName, k, 1, true) then return true end
+            end
+        end
+        if uis.TouchEnabled and not uis.MouseEnabled then return true end
+        local okPi, pi = pcall(function() return uis.PreferredInput end)
+        if okPi and pi == Enum.PreferredInput.Touch then return true end
+        if uis.TouchEnabled and (uis.AccelerometerEnabled == true or uis.GyroEnabled == true) then
+            return true
+        end
+        if uis.TouchEnabled and not uis.KeyboardEnabled then return true end
+        local okLi, lit = pcall(function() return uis:GetLastInputType() end)
+        if okLi and lit == Enum.UserInputType.Touch then return true end
+        return false
+    end
+    return function()
+        if State.TouchSeen == true then return true end
+        if State.LowPowerCache == true then return true end
+        local mode = CONFIG.LowPowerMode
+        if mode == "on" then State.LowPowerCache = true return true end
+        if mode == "off" then return false end
+        local now = os.clock()
+        if State.LowPowerCache == false and (now - State.LowPowerAt) < 2 then return false end
+        State.LowPowerAt = now
+        local ok, res = pcall(probe)
+        if not ok then res = isMobileDevice == true end
+        State.LowPowerCache = res == true
+        return State.LowPowerCache
+    end
+end)()
+pcall(function()
+    UserInputService.InputBegan:Connect(function(input)
+        if input and input.UserInputType == Enum.UserInputType.Touch then
+            State.TouchSeen = true
+        end
+    end)
+end)
 State.MobNameIgnore = setmetatable({}, { __mode = "k" })
 local function isIgnoredMob(mob)
     if not mob then return true end
@@ -1197,7 +1289,8 @@ local fastAttackLoop = (function()
         if isTyping() then continue end
         if not State.AutoFarm and not Config.FastAttackPlayer then continue end
         if Config.OneShotEnabled and BossFloors.IsBoss(State.LockedLevel)
-            and not bossM1GraceActive() then continue end
+            and not bossM1GraceActive()
+            and not (State.OSFallbackUntil and tick() < State.OSFallbackUntil) then continue end
         local Character = player.Character
         local myHrp = Character and Character:FindFirstChild('HumanoidRootPart')
         if not Character or not myHrp then continue end
@@ -1208,14 +1301,13 @@ local fastAttackLoop = (function()
         local busyObj = Character:FindFirstChild("Busy")
         if busyObj and busyObj.Value then continue end
         local Tool = Character:FindFirstChildOfClass('Tool')
-        if Tool then
+        if Tool and Config.AttackMode ~= "bypass" then
             local isChop = string.find(string.lower(Tool.Name), "chop") ~= nil
-            if not (
-                Tool:GetAttribute('WeaponType') == 'Melee' or
-                Tool:GetAttribute('WeaponType') == 'Sword' or
-                isChop or
-                (Tool:GetAttribute('WeaponType') == 'Demon Fruit' and (Tool.Name == "Light-Light" or Tool.Name == "Ice-Ice"))
-            ) then continue end
+            local wt = Tool:GetAttribute('WeaponType')
+            if wt ~= nil and wt ~= 'Melee' and wt ~= 'Sword' and not isChop
+                and not (wt == 'Demon Fruit' and (Tool.Name == "Light-Light" or Tool.Name == "Ice-Ice")) then
+                continue
+            end
         end
         local attackRange = tonumber(CONFIG.FastAttackRange) or Config.AttackRange or 380
         local range2 = attackRange * attackRange
@@ -1272,7 +1364,54 @@ local fastAttackLoop = (function()
                 local _Head = BladeHits[1][1]:FindFirstChild('Head') or BladeHits[1][2]
                 if _Head then
                     lastAttackTime = tick()
+                    if Config.AttackMode == "bypass"
+                        and (remoteEvent == nil or remoteEvent.Parent == nil) then
+                        for _, Rem in ipairs(Folders) do
+                            if Rem and Rem.Parent then
+                                for _, r in ipairs(Rem:GetChildren()) do
+                                    if r:IsA("RemoteEvent") and r:GetAttribute("Id") ~= nil then
+                                        remoteId = r:GetAttribute("Id")
+                                        remoteEvent = r
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    local bypassOnly = (Config.AttackMode == "bypass")
+                        and remoteEvent ~= nil and remoteId ~= nil
                     local sessionToken = generateRegisterHitToken()
+                    if bypassOnly then
+                        local reps = Config.DoubleAttack and 2 or 1
+                        local netLib = State.NetLib
+                        if type(netLib) ~= "table" then
+                            pcall(function() netLib = require(Net) end)
+                            State.NetLib = netLib
+                        end
+                        for _ = 1, reps do
+                            pcall(function()
+                                RegisterAttack:FireServer(0.1)
+                                if netLib and netLib.RemoteEvent then
+                                    netLib:RemoteEvent('RegisterHit', true)
+                                end
+                                RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
+                                cloneref(remoteEvent):FireServer(
+                                    string.gsub('RE/RegisterHit', '.', function(p)
+                                        return string.char(bit32.bxor(string.byte(p), math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1))
+                                    end),
+                                    bit32.bxor(remoteId + 909090, Net.seed:InvokeServer() * 2),
+                                    _Head, BladeHits
+                                )
+                            end)
+                        end
+                        if State.AutoFarm and LeftClickRemote then
+                            pcall(function()
+                                LeftClickRemote:FireServer(_Head.Position)
+                            end)
+                        end
+                        if Config.RemoveAnimationFast and CancelEquipAnim then
+                            pcall(function() CancelEquipAnim:FireServer() end)
+                        end
+                    else
                     pcall(function()
                         RegisterAttack:FireServer(0.1)
                         RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
@@ -1302,7 +1441,14 @@ local fastAttackLoop = (function()
                     if Config.BypassFastAttack and remoteEvent then
                         task.spawn(function()
                             pcall(function()
-                                Net:RemoteEvent('RegisterHit', true)
+                                local netLib2 = State.NetLib
+                                if type(netLib2) ~= "table" then
+                                    pcall(function() netLib2 = require(Net) end)
+                                    State.NetLib = netLib2
+                                end
+                                if netLib2 and netLib2.RemoteEvent then
+                                    netLib2:RemoteEvent('RegisterHit', true)
+                                end
                                 cloneref(remoteEvent):FireServer(
                                     string.gsub('RE/RegisterHit', '.', function(p)
                                         return string.char(bit32.bxor(string.byte(p), math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1))
@@ -1312,6 +1458,7 @@ local fastAttackLoop = (function()
                                 )
                             end)
                         end)
+                    end
                     end
                 end
         end
@@ -2027,12 +2174,40 @@ local bringMonsterLoop = (function()
                 local hardPause = (not Config.BringMonsterEnabled)
                     or (not State.AutoFarm)
                     or bossPaused
-                if hardPause and next(bringBodyPositions) ~= nil then
+                local keepHeld = (CONFIG.BringNeverRelease ~= false)
+                    and Config.BringMonsterEnabled
+                    and next(bringBodyPositions) ~= nil
+                if hardPause and next(bringBodyPositions) ~= nil and not keepHeld then
                     local toClean = {}
                     for mob in pairs(bringBodyPositions) do toClean[#toClean + 1] = mob end
                     for _, mob in ipairs(toClean) do dropMob(mob) end
                 end
-                if hardPause then
+                if keepHeld then
+                    local holdC = State.BringHoldPoint or State.BringPilePoint or State.BringGatherCenter
+                    local goneList = nil
+                    for mP, bpP in pairs(bringBodyPositions) do
+                        if not mP.Parent or typeof(bpP) ~= "Instance" or not bpP.Parent then
+                            goneList = goneList or {}
+                            goneList[#goneList + 1] = mP
+                        else
+                            local tgtP = bringLockPos[mP] or holdC
+                            if tgtP then
+                                pcall(function()
+                                    bpP.Position = tgtP
+                                    local rP = mP:FindFirstChild("HumanoidRootPart")
+                                        or (mP:IsA("Model") and mP.PrimaryPart)
+                                    if rP then
+                                        rP.AssemblyLinearVelocity  = Vector3.zero
+                                        rP.AssemblyAngularVelocity = Vector3.zero
+                                    end
+                                end)
+                            end
+                        end
+                    end
+                    if goneList then
+                        for _, mob in ipairs(goneList) do dropMob(mob) end
+                    end
+                elseif hardPause then
                     bringAnchorMob = nil
                     nextIdx        = 0
                     freeIdx        = {}
@@ -2502,7 +2677,8 @@ local fruitM1Loop = (function()
         task.wait(clickDelay)
         if not State.AutoFarm then continue end
         if Config.OneShotEnabled and BossFloors.IsBoss(State.LockedLevel)
-            and not bossM1GraceActive() then continue end
+            and not bossM1GraceActive()
+            and not (State.OSFallbackUntil and tick() < State.OSFallbackUntil) then continue end
         if not Character or not hrp then continue end
         local hum = Character:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then continue end
@@ -2944,12 +3120,17 @@ local getOneShotEnemies = (function(hrp)
     for _, folder in ipairs(folders) do
         if folder then
             for _, e in ipairs(folder:GetChildren()) do
-                if e:IsA("Model") and not e.Name:lower():find("blank")
-                    and not isIgnoredMob(e) then
-                    local ehrp = e:FindFirstChild("HumanoidRootPart") or (e:IsA("Model") and e.PrimaryPart)
-                    local hum = e:FindFirstChildOfClass("Humanoid")
-                    if ehrp and hum and hum.Health > 0 and (ehrp.Position - hrp.Position).Magnitude <= 800 then
-                        table.insert(valid, e)
+                if e:IsA("Model") and not e.Name:lower():find("blank") then
+                    local isBossE = (e:GetAttribute("IsBoss") == true)
+                        or (e:GetAttribute("RaidBoss") == true)
+                    if isBossE or not isIgnoredMob(e) then
+                        local ehrp = e:FindFirstChild("HumanoidRootPart") or (e:IsA("Model") and e.PrimaryPart)
+                        local hum = e:FindFirstChildOfClass("Humanoid")
+                        local cap = isBossE and 8000 or 800
+                        if ehrp and hum and hum.Health > 0
+                            and (ehrp.Position - hrp.Position).Magnitude <= cap then
+                            table.insert(valid, e)
+                        end
                     end
                 end
             end
@@ -3135,6 +3316,10 @@ local oneShotLoop = (function()
         end
         local enemies = getOneShotEnemies(hrp)
         if #enemies == 0 then
+            local bossAlive = BossFloors.FindAliveBoss(hrp)
+            if bossAlive then enemies = { bossAlive } end
+        end
+        if #enemies == 0 then
             if BossZero:Transitioning() then
                 task.wait(0.1)
                 continue
@@ -3169,11 +3354,20 @@ local oneShotLoop = (function()
                 local fired = doOneShotOnTarget(tar, hrp)
                 if fired then
                     lastOneShotFire = tick()
+                    State.OSFailCount = 0
+                    State.OSFallbackUntil = nil
                     BossZero:NoteOneShot(tar)
                     oneShotTargetIndex = (oneShotTargetIndex % #enemies) + 1
-                elseif tick() - lastOneShotFire > 2 then
-                    oneShotTargetIndex = 1
-                    lastOneShotFire = tick()
+                else
+                    State.OSFailCount = (State.OSFailCount or 0) + 1
+                    if State.OSFailCount >= (tonumber(CONFIG.OSFallbackAfter) or 6) then
+                        State.OSFailCount = 0
+                        State.OSFallbackUntil = tick() + (tonumber(CONFIG.OSFallbackFor) or 8)
+                    end
+                    if tick() - lastOneShotFire > 2 then
+                        oneShotTargetIndex = 1
+                        lastOneShotFire = tick()
+                    end
                 end
             end
         end
@@ -4719,6 +4913,9 @@ local function addFlowingBorder(host, opts)
     local speed   = opts.speed      or 0.15
     local thick   = opts.size       or 1.5
     local count   = opts.dots       or 56
+    if State.isLowPower() then
+        count = math.min(count, tonumber(CONFIG.MobileFlowDots) or 10)
+    end
     local band    = opts.band       or 0.13
     local peak    = opts.peak       or 0.1
     new("UIStroke", {
@@ -4774,8 +4971,14 @@ local function addFlowingBorder(host, opts)
     }
 end
 task.spawn((function()
+    local lastFlowAt = 0
     while scriptRunning do
         local now = os.clock()
+        local flowMinDt = State.isLowPower()
+            and (1 / (tonumber(CONFIG.MobileFlowFPS) or 15))
+            or (1 / (tonumber(CONFIG.FlowFPS) or 40))
+        if #flowItems > 0 and (now - lastFlowAt) >= flowMinDt then
+        lastFlowAt = now
         for i = #flowItems, 1, -1 do
             local item = flowItems[i]
             local layer = item.layer
@@ -4817,6 +5020,7 @@ task.spawn((function()
             else
                 table.remove(flowItems, i)
             end
+        end
         end
         task.wait()
     end
@@ -5763,6 +5967,15 @@ do
         if _G.AutoEquip_Enabled then equipByType(v) end
         SaveSettings()
     end)
+    do
+        local AM_NORMAL = T("正常", "Normal")
+        local AM_BYPASS = T("繞過攻擊", "Bypass attack")
+        local curAM = (Config.AttackMode == "bypass") and AM_BYPASS or AM_NORMAL
+        makeDropdown(rightCol, "攻擊模式", { AM_NORMAL, AM_BYPASS }, curAM, function(v)
+            Config.AttackMode = (v == AM_BYPASS) and "bypass" or "normal"
+            SaveSettings()
+        end)
+    end
     makeDropdown(rightCol, "選卡模式", CARD_MODE_NAMES, CARD_MODE_NAMES[_G.AutoCard_ModeIndex] or "Melee", (function(v)
         for i, name in ipairs(CARD_MODE_NAMES) do
             if name == v then _G.AutoCard_ModeIndex = i break end
@@ -6125,9 +6338,17 @@ do
             end
         end)
     end)
+    local lastFreezeAt = 0
     local _heartbeatFreeze = (function()
         if State.AutoFarm and character and hrp and humanoid and humanoid.Health > 0 then
-            freezePlayerPhysics(character)
+            local nowF = os.clock()
+            local freezeMinDt = State.isLowPower()
+                and (1 / (tonumber(CONFIG.MobileFreezeFPS) or 20))
+                or (1 / (tonumber(CONFIG.FreezeFPS) or 60))
+            if nowF - lastFreezeAt >= freezeMinDt then
+                lastFreezeAt = nowF
+                freezePlayerPhysics(character)
+            end
         end
     end)
     addConnection(RunService.Heartbeat:Connect(_heartbeatFreeze))
