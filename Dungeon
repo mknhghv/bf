@@ -145,6 +145,7 @@ local CONFIG = {
     PropMaxHP = 5000,
     PropRadius = 700,
     FinalDungeonLevel = 20,
+    FinalDungeonLevel2 = 100,
     BossBarGap = 1.5,
     BringInterval = 0.01,
     BringOwnerRetry = 0.5,
@@ -158,6 +159,7 @@ local CONFIG = {
     FlySnapDist = 45,
     FastAttackRange = 800,
     StallSkipSec = 4,
+    StallNearDist = 120,
     V3Interval = 30,
     HookDoubleAttack = true,
     BringFocusRange = 60,
@@ -167,7 +169,7 @@ local CONFIG = {
     BringTick      = 0.05,
     BringScanInterval = 0.08,
     BringBelowFloorY = 25,
-    BringPileLiftY = 5,
+    BringPileLiftY = 0,
     BringRestoreCollideOnLock = true,
     BringPassWall = false,
     BringClampPileY = true,
@@ -187,7 +189,7 @@ local CONFIG = {
     BossSkillSafeDist = 80,
     BossSkillRoomMargin = 40,
     RoomMargin = 40,
-    BringSimRadius = 500,
+    BringSimRadius = 3000,
     BringFarDrag   = 0,
     BringStuckTime = 0.9,
     BringStuckDist = 26,
@@ -470,7 +472,6 @@ addConnection(player.Idled:Connect(function()
     VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
 end))
 local currentTween = nil
-local currentFlyCFrame = nil
 local flyHeartbeatConn = nil
 local FLY_EASING_STYLE = Enum.EasingStyle.Linear
 local FLY_EASING_DIRECTION = Enum.EasingDirection.Out
@@ -483,45 +484,78 @@ local function removeNightVelocity()
         if nv then nv:Destroy() end
     end
 end
-local function tweenSpeed()
+local function tweenSpeed(preV4, preNormal)
     local plr = game.Players.LocalPlayer
     local ch = plr and plr.Character
     local rt = ch and ch:FindFirstChild("RaceTransformed")
     if rt ~= nil and rt:IsA("BoolValue") and rt.Value == true then
-        return tonumber(CONFIG.TweenSpeedV4) or 400
+        return preV4 or tonumber(CONFIG.TweenSpeedV4) or 400
     end
-    return tonumber(CONFIG.TweenSpeed) or 300
+    return preNormal or tonumber(CONFIG.TweenSpeed) or 300
 end
-local steppedCanCollideConn = nil
 local steppedCharCache = nil
 local steppedPartsCache = {}
 local steppedCacheTime = 0
-local startSteppedCanCollide = (function()
-    if steppedCanCollideConn then return end
-    steppedCanCollideConn = RunService.Stepped:Connect((function()
-        local char = player and player.Character
-        if not char then steppedPartsCache = {}; steppedCharCache = nil; return end
-        local now = os.clock()
-        if char ~= steppedCharCache or now - steppedCacheTime > 3 then
-            steppedCharCache = char
-            steppedCacheTime = now
-            steppedPartsCache = {}
-            for _, desc in ipairs(char:GetDescendants()) do
-                if desc:IsA("BasePart") then
-                    steppedPartsCache[#steppedPartsCache + 1] = desc
+State._steppedActive = false
+State._ensureUnifiedHeartbeat = function()
+    if flyHeartbeatConn then return end
+    local lastPos = nil
+    local lastPosAt = 0
+    flyHeartbeatConn = addConnection(RunService.Heartbeat:Connect(function()
+        if State._steppedActive then
+            local char = player and player.Character
+            if not char then
+                steppedPartsCache = {}
+                steppedCharCache = nil
+            else
+                local now = os.clock()
+                if char ~= steppedCharCache or now - steppedCacheTime > 3 then
+                    steppedCharCache = char
+                    steppedCacheTime = now
+                    steppedPartsCache = {}
+                    for _, desc in ipairs(char:GetDescendants()) do
+                        if desc:IsA("BasePart") then
+                            steppedPartsCache[#steppedPartsCache + 1] = desc
+                        end
+                    end
+                end
+                for _, part in ipairs(steppedPartsCache) do
+                    if part.CanCollide then part.CanCollide = false end
                 end
             end
         end
-        for _, part in ipairs(steppedPartsCache) do
-            if part.CanCollide then part.CanCollide = false end
+        if not currentTween then return end
+        local char = player and player.Character
+        local curHrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not curHrp then return end
+        local now = os.clock()
+        local pos = curHrp.Position
+        if lastPos and (now - lastPosAt) < 1 and (pos - lastPos).Magnitude > 200 then
+            currentTween:Cancel()
+            currentTween = nil
+            lastPos = pos
+            lastPosAt = now
+            return
         end
+        lastPos = pos
+        lastPosAt = now
+        local blocked = game:GetService("CollectionService"):HasTag(player, "Teleporting")
+            or (humanoid and humanoid.PlatformStand == true)
+        if blocked then
+            currentTween:Cancel()
+            currentTween = nil
+            return
+        end
+        curHrp.AssemblyLinearVelocity = Vector3.zero
     end))
+end
+local startSteppedCanCollide = (function()
+    if State._steppedActive then return end
+    State._steppedActive = true
+    State._ensureUnifiedHeartbeat()
 end)
 local function stopSteppedCanCollide()
-    if steppedCanCollideConn then
-        steppedCanCollideConn:Disconnect()
-        steppedCanCollideConn = nil
-    end
+    State._steppedActive = false
     steppedPartsCache = {}
     steppedCharCache = nil
 end
@@ -530,22 +564,20 @@ local function stopFlyHeartbeat()
         flyHeartbeatConn:Disconnect()
         flyHeartbeatConn = nil
     end
+    State._steppedActive = false
 end
 local lastFlyTarget = nil
 local lastFlyDist = nil
-local function flyTo(targetCFrame, customSpeed, snapByTime)
+local function flyTo(targetCFrame, customSpeed, snapByTime, pathJitOverride)
     LPH_ATTRIBUTES(VM(NONE))
     if not hrp then return end
-    local blocked = false
-    pcall(function()
-        blocked = game:GetService("CollectionService"):HasTag(player, "Teleporting")
-            or (humanoid and humanoid.PlatformStand == true)
-    end)
+    local blocked = game:GetService("CollectionService"):HasTag(player, "Teleporting")
+        or (humanoid and humanoid.PlatformStand == true)
     if blocked then
-        if currentTween then pcall(function() currentTween:Cancel() end); currentTween = nil end
+        if currentTween then currentTween:Cancel(); currentTween = nil end
         return
     end
-    local pathJit = tonumber(CONFIG.FlyPathJitter) or 0
+    local pathJit = pathJitOverride or tonumber(CONFIG.FlyPathJitter) or 0
     if pathJit > 0 then
         local jx = (math.random() * 2 - 1) * pathJit
         local jy = (math.random() * 2 - 1) * pathJit
@@ -569,7 +601,7 @@ local function flyTo(targetCFrame, customSpeed, snapByTime)
     local speed = customSpeed or tweenSpeed()
     local time = distance / speed
     if currentTween then
-        pcall(function() currentTween:Cancel() end)
+        currentTween:Cancel()
         currentTween = nil
     end
     lastFlyTarget = targetCFrame.Position
@@ -582,24 +614,19 @@ local function flyTo(targetCFrame, customSpeed, snapByTime)
 end
 local function stopFly()
     local hadFly = (currentTween ~= nil)
-    if currentTween then pcall(function() currentTween:Cancel() end); currentTween = nil end
-    currentFlyCFrame = nil
+    if currentTween then currentTween:Cancel(); currentTween = nil end
     local char2 = player and player.Character
     local root2 = char2 and char2:FindFirstChild("HumanoidRootPart")
-    pcall(function()
-        if root2 then
-            local flyBv = root2:FindFirstChild("FlyVelocity")
-            if flyBv then flyBv:Destroy(); hadFly = true end
-        end
-    end)
-    pcall(removeNightVelocity)
+    if root2 then
+        local flyBv = root2:FindFirstChild("FlyVelocity")
+        if flyBv then flyBv:Destroy(); hadFly = true end
+    end
+    removeNightVelocity()
     local hum2 = char2 and char2:FindFirstChildOfClass("Humanoid")
     local wasPhysics = false
-    pcall(function()
-        if hum2 then
-            wasPhysics = (hum2:GetState() == Enum.HumanoidStateType.Physics) or hum2.PlatformStand == true
-        end
-    end)
+    if hum2 then
+        wasPhysics = (hum2:GetState() == Enum.HumanoidStateType.Physics) or hum2.PlatformStand == true
+    end
     -- 沒有飛行殘留就不要動速度：主迴圈每 0.15s 呼叫一次，
     -- 若每次都把 AssemblyLinearVelocity 歸零，角色會永遠無法加速下落（緩緩飄落）
     if not hadFly and not wasPhysics then return end
@@ -616,42 +643,45 @@ local function stopFly()
         end
     end)
 end
-;(function()
-    local lastPos = nil
-    local lastPosAt = 0
-    flyHeartbeatConn = addConnection(RunService.Heartbeat:Connect(function()
-        if not currentTween then return end
-        local char = player and player.Character
-        local curHrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not curHrp then return end
-        local now = os.clock()
-        local pos = curHrp.Position
-        if lastPos and (now - lastPosAt) < 1 and (pos - lastPos).Magnitude > 200 then
-            pcall(function() currentTween:Cancel() end)
-            currentTween = nil
-            currentFlyCFrame = nil
-            lastPos = pos
-            lastPosAt = now
-            return
+State._restoreCharCollide = function(char)
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = (part.Name ~= "HumanoidRootPart")
         end
-        lastPos = pos
-        lastPosAt = now
-        local blocked = false
-        pcall(function()
-            blocked = game:GetService("CollectionService"):HasTag(player, "Teleporting")
-                or (humanoid and humanoid.PlatformStand == true)
-        end)
-        if blocked then
-            pcall(function() currentTween:Cancel() end)
-            currentTween = nil
-            currentFlyCFrame = nil
-            return
+    end
+end
+local function restoreCharacterPhysics()
+    pcall(stopFly)
+    if type(State._stopPadTween) == "function" then pcall(State._stopPadTween) end
+    pcall(function()
+        local c = player and player.Character
+        if not c then return end
+        local r = c:FindFirstChild("HumanoidRootPart")
+        local hd = c:FindFirstChild("Head")
+        local h = c:FindFirstChildOfClass("Humanoid")
+        if r then
+            for _, n in ipairs({ "FlyVelocity", "PadBodyClip", "FollowBodyPos" }) do
+                local o = r:FindFirstChild(n)
+                if o then o:Destroy() end
+            end
+            r.AssemblyLinearVelocity  = Vector3.zero
+            r.AssemblyAngularVelocity = Vector3.zero
         end
-        pcall(function()
-            curHrp.AssemblyLinearVelocity = Vector3.zero
-        end)
-    end))
-end)()
+        if hd then
+            local nv = hd:FindFirstChild("NightVelocity")
+            if nv then nv:Destroy() end
+        end
+        State._restoreCharCollide(c)
+        if h and h.Health > 0 then
+            h.PlatformStand = false
+            if h:GetState() == Enum.HumanoidStateType.Physics then
+                h:ChangeState(Enum.HumanoidStateType.Running)
+            end
+        end
+    end)
+end
+State._ensureUnifiedHeartbeat()
 local function ensureFlyVelocity()
     if not hrp then return end
     -- 沒在自動農場或跟隨玩家時，不要建立懸浮約束（否則關閉功能後會持續抵消重力）
@@ -691,6 +721,9 @@ do
     local function padStopTween()
         padTweenActive = false
         stopSteppedCanCollide()
+        pcall(function()
+            State._restoreCharCollide(player and player.Character)
+        end)
         if padActiveTween then
             padActiveTween:Cancel()
             padActiveTween = nil
@@ -768,6 +801,7 @@ do
             end
         end)
     end
+    State._stopPadTween = padStopTween
 end
 local ONE_SHOT_LEVELS = {
     [5] = true,
@@ -824,10 +858,11 @@ function BossFloors.FindAliveBoss(hrp)
     for _, folder in ipairs(folders) do
         if folder then
             for _, e in ipairs(folder:GetChildren()) do
-                if e:IsA("Model") and not e.Name:lower():find("blank") then
+                local info = State._getMobInfo(e)
+                if e:IsA("Model") and not string.find(info.lowerName, "blank", 1, true) then
                     if e:GetAttribute("IsBoss") == true or e:GetAttribute("RaidBoss") == true then
-                        local hum = e:FindFirstChildOfClass("Humanoid")
-                        local ehrp = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                        local hum = info.hum
+                        local ehrp = info.hrp
                         if hum and hum.Health > 0 and ehrp then
                             local d = myPos and (ehrp.Position - myPos).Magnitude or 0
                             if d < bestD then best, bestD = e, d end
@@ -880,7 +915,7 @@ State.isBossModel = function(model)
     end
     return false
 end
-State.flyYBob = function()
+State._flyBob = function(phase)
     LPH_ATTRIBUTES(VM(NONE))
     local now = os.clock()
     local t0  = State.FlyBobT0
@@ -890,32 +925,11 @@ State.flyYBob = function()
     end
     local amp = CONFIG.CombatOrbitYBob or 2.0
     local spd = CONFIG.CombatOrbitYSpeed or 2.0
-    return math.sin((now - t0) * spd) * amp
+    return math.sin((now - t0) * spd + phase) * amp
 end
-State.flyXBob = function()
-    LPH_ATTRIBUTES(VM(NONE))
-    local now = os.clock()
-    local t0  = State.FlyBobT0
-    if not t0 then
-        t0 = now
-        State.FlyBobT0 = t0
-    end
-    local amp = CONFIG.CombatOrbitYBob or 2.0
-    local spd = CONFIG.CombatOrbitYSpeed or 2.0
-    return math.sin((now - t0) * spd + math.pi / 3) * amp
-end
-State.flyZBob = function()
-    LPH_ATTRIBUTES(VM(NONE))
-    local now = os.clock()
-    local t0  = State.FlyBobT0
-    if not t0 then
-        t0 = now
-        State.FlyBobT0 = t0
-    end
-    local amp = CONFIG.CombatOrbitYBob or 2.0
-    local spd = CONFIG.CombatOrbitYSpeed or 2.0
-    return math.sin((now - t0) * spd + math.pi * 2 / 3) * amp
-end
+State.flyYBob = function() return State._flyBob(0) end
+State.flyXBob = function() return State._flyBob(math.pi / 3) end
+State.flyZBob = function() return State._flyBob(math.pi * 2 / 3) end
 local function isM1FruitTool(item)
     if not item or not item:IsA("Tool") then return false end
 
@@ -1045,6 +1059,7 @@ end
 local IGNORE_SLOT_INDEX = 6
 
 State.RuntimeIgnored = setmetatable({}, { __mode = "k" })
+State.RuntimeIgnoredAt = setmetatable({}, { __mode = "k" })
 local ignoreSlotMob, ignoreSlotAt = nil, -1
 local getIgnoreSlotMob = (function()
     LPH_ATTRIBUTES(VM(NONE))
@@ -1056,6 +1071,13 @@ local getIgnoreSlotMob = (function()
         if ef then
             local kids = ef:GetChildren()
             if #kids >= 6 then
+                table.sort(kids, function(a, b)
+                    if a.Name ~= b.Name then return a.Name < b.Name end
+                    local ai, bi = 0, 0
+                    pcall(function() ai = a:GetDebugId() end)
+                    pcall(function() bi = b:GetDebugId() end)
+                    return ai < bi
+                end)
                 ignoreSlotMob = kids[6]
             end
         end
@@ -1123,26 +1145,23 @@ State.MobNameIgnore = setmetatable({}, { __mode = "k" })
 local function isIgnoredMob(mob)
     if not mob then return true end
 
-    if State.RuntimeIgnored[mob] then return true end
-    local nameCache = State.MobNameIgnore
-    local cached = nameCache[mob]
-    if cached == nil then
-        local n = mob.Name
-        cached = (n == "Blank Buddy") or (n == "Player") or isShadow(n)
-        if not cached then
-            local low = string.lower(n)
-            cached = string.find(low, "blank buddy", 1, true) ~= nil
-                or string.find(low, "blankbuddy", 1, true) ~= nil
+    if State.RuntimeIgnored[mob] then
+        local at = State.RuntimeIgnoredAt[mob]
+        if at and (os.clock() - at) > 30 then
+            State.RuntimeIgnored[mob] = nil
+            State.RuntimeIgnoredAt[mob] = nil
+        else
+            return true
         end
-        nameCache[mob] = cached
     end
-    if cached then return true end
+    local info = State._getMobInfo(mob)
+    if info.nameIgnored then return true end
     if isIgnoredSlotMob(mob) then
 
         if Config.BringIgnoreSlot6 == true then return true end
-        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local hum = info.hum
         if not hum or hum.Health <= 0 then return true end
-        if not (mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart)) then return true end
+        if not info.hrp then return true end
         if Players:GetPlayerFromCharacter(mob) then return true end
         return false
     end
@@ -1169,13 +1188,14 @@ local detectionLoop = (function()
             if not container then return end
             for _, item in ipairs(container:GetChildren()) do
                 if item:IsA("Tool") then
+                    local itemLower = string.lower(item.Name)
                     if item.Name == "Dragonstorm" then
                         foundDragonstorm = true
                     end
-                    if string.find(string.lower(item.Name), "blade", 1, true) then
+                    if string.find(itemLower, "blade", 1, true) then
                         foundBlade = true
                     end
-                    local isChop = string.find(string.lower(item.Name), "chop") ~= nil
+                    local isChop = string.find(itemLower, "chop") ~= nil
                     if (item:GetAttribute('WeaponType') == 'Demon Fruit' or item.ToolTip == "Blox Fruit") and item:FindFirstChild("LeftClickRemote") and not isChop then
                         M1Fruit = item
                         flagFruit = true
@@ -1220,19 +1240,58 @@ local Folders = {
     ReplicatedStorage.Assets,
     ReplicatedStorage.FX,
 }
+State.RemotePool = {}
+State.addRemote = function(r)
+    if not r or not r:IsA("RemoteEvent") then return end
+    local id = r:GetAttribute("Id")
+    if id == nil then return end
+    remoteId = id
+    remoteEvent = r
+    local pool = State.RemotePool
+    for _, e in ipairs(pool) do
+        if e.r == r then e.id = id return end
+    end
+    pool[#pool + 1] = { r = r, id = id }
+end
+State.pickRemote = function()
+    local pool = State.RemotePool
+    local i = #pool
+    while i >= 1 do
+        local e = pool[i]
+        if not e or not e.r or e.r.Parent == nil then
+            table.remove(pool, i)
+        end
+        i = i - 1
+    end
+    if #pool == 0 then
+        for _, Remotes in ipairs(Folders) do
+            pcall(function()
+                for _, remote in ipairs(Remotes:GetChildren()) do
+                    if remote:IsA('RemoteEvent') and remote:GetAttribute('Id') then
+                        State.addRemote(remote)
+                    end
+                end
+            end)
+        end
+        pool = State.RemotePool
+    end
+    if #pool > 0 then
+        local e = pool[math.random(1, #pool)]
+        return e.r, e.id
+    end
+    return nil, nil
+end
 (function()
 for _, Remotes in ipairs(Folders) do
     pcall((function()
         for _, remote in ipairs(Remotes:GetChildren()) do
             if remote:IsA('RemoteEvent') and remote:GetAttribute('Id') then
-                remoteId = remote:GetAttribute('Id')
-                remoteEvent = remote
+                State.addRemote(remote)
             end
         end
         Remotes.ChildAdded:Connect(function(add)
             if add:IsA('RemoteEvent') and add:GetAttribute('Id') then
-                remoteId = add:GetAttribute('Id')
-                remoteEvent = add
+                State.addRemote(add)
             end
         end)
     end))
@@ -1273,8 +1332,33 @@ local function safeDelay(t, fn, ...)
 end
 State.StallHp = setmetatable({}, { __mode = "k" })
 State.StallAt = setmetatable({}, { __mode = "k" })
+State.isStalledMob = function(mob)
+    if not mob then return false end
+    local last = State.StallAt[mob]
+    if not last then return false end
+    local hum = mob:FindFirstChildOfClass("Humanoid")
+    if not hum then return true end
+    if State.StallHp[mob] ~= hum.Health then return false end
+    return (tick() - last) > (tonumber(CONFIG.StallSkipSec) or 4)
+end
+State.AnyAliveEnemy = function()
+    local ef = workspace:FindFirstChild("Enemies")
+    if not ef then return false end
+    for _, m in ipairs(ef:GetChildren()) do
+        if m:IsA("Model") then
+            local info = State._getMobInfo(m)
+            if not string.find(info.lowerName, "blank", 1, true) then
+                local hum = info.hum
+                if hum and hum.Health > 0 then return true end
+            end
+        end
+    end
+    return false
+end
 local fastAttackLoop = (function()
     LPH_ATTRIBUTES(VM(NONE))
+    local cfgAt = -math.huge
+    local cfgAttackRange, cfgStallWindow, cfgStallNearDist = 380, 4, 120
     while scriptRunning do
         if (Config.FastAttackDelay or 0) > 0 then
             task.wait(Config.FastAttackDelay)
@@ -1309,12 +1393,21 @@ local fastAttackLoop = (function()
                 continue
             end
         end
-        local attackRange = tonumber(CONFIG.FastAttackRange) or Config.AttackRange or 380
+        local nowCfg = os.clock()
+        if nowCfg - cfgAt >= 1 then
+            cfgAt = nowCfg
+            cfgAttackRange = tonumber(CONFIG.FastAttackRange) or Config.AttackRange or 380
+            cfgStallWindow = tonumber(CONFIG.StallSkipSec) or 4
+            cfgStallNearDist = tonumber(CONFIG.StallNearDist) or 120
+        end
+        local attackRange = cfgAttackRange
         local range2 = attackRange * attackRange
         local myPos = myHrp.Position
         local minHp = Config.HealthMobThreshold or 0
         local nowStall = tick()
-        local stallWindow = tonumber(CONFIG.StallSkipSec) or 4
+        local stallWindow = cfgStallWindow
+        local stallNearDist = cfgStallNearDist
+        local stallNear2 = stallNearDist * stallNearDist
         local stallHp = State.StallHp
         local stallAt = State.StallAt
         local scan = {}
@@ -1336,17 +1429,19 @@ local fastAttackLoop = (function()
                 local mobHrp = Mob:FindFirstChild('HumanoidRootPart')
                 local mobHum = Mob:FindFirstChild('Humanoid')
                 if mobHrp and mobHum and mobHum.Health > minHp then
-                    local hpNow = mobHum.Health
-                    if stallHp[Mob] ~= hpNow then
-                        stallHp[Mob] = hpNow
-                        stallAt[Mob] = nowStall
-                    elseif nowStall - (stallAt[Mob] or nowStall) > stallWindow then
-                        continue
-                    end
                     local dx = mobHrp.Position.X - myPos.X
                     local dy = mobHrp.Position.Y - myPos.Y
                     local dz = mobHrp.Position.Z - myPos.Z
                     local d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= stallNear2 then
+                        local hpNow = mobHum.Health
+                        if stallHp[Mob] ~= hpNow then
+                            stallHp[Mob] = hpNow
+                            stallAt[Mob] = nowStall
+                        elseif nowStall - (stallAt[Mob] or nowStall) > stallWindow then
+                            continue
+                        end
+                    end
                     if d2 <= range2 then
                         scan[#scan + 1] = { Mob, mobHrp, d2 }
                     end
@@ -1364,21 +1459,12 @@ local fastAttackLoop = (function()
                 local _Head = BladeHits[1][1]:FindFirstChild('Head') or BladeHits[1][2]
                 if _Head then
                     lastAttackTime = tick()
-                    if Config.AttackMode == "bypass"
-                        and (remoteEvent == nil or remoteEvent.Parent == nil) then
-                        for _, Rem in ipairs(Folders) do
-                            if Rem and Rem.Parent then
-                                for _, r in ipairs(Rem:GetChildren()) do
-                                    if r:IsA("RemoteEvent") and r:GetAttribute("Id") ~= nil then
-                                        remoteId = r:GetAttribute("Id")
-                                        remoteEvent = r
-                                    end
-                                end
-                            end
-                        end
+                    local randRemote, randId = nil, nil
+                    if Config.AttackMode == "bypass" then
+                        randRemote, randId = State.pickRemote()
                     end
                     local bypassOnly = (Config.AttackMode == "bypass")
-                        and remoteEvent ~= nil and remoteId ~= nil
+                        and randRemote ~= nil and randId ~= nil
                     local sessionToken = generateRegisterHitToken()
                     if bypassOnly then
                         local reps = Config.DoubleAttack and 2 or 1
@@ -1389,16 +1475,18 @@ local fastAttackLoop = (function()
                         end
                         for _ = 1, reps do
                             pcall(function()
+                                local rR, rI = State.pickRemote()
+                                if not rR then rR, rI = randRemote, randId end
                                 RegisterAttack:FireServer(0.1)
                                 if netLib and netLib.RemoteEvent then
                                     netLib:RemoteEvent('RegisterHit', true)
                                 end
                                 RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
-                                cloneref(remoteEvent):FireServer(
+                                cloneref(rR):FireServer(
                                     string.gsub('RE/RegisterHit', '.', function(p)
                                         return string.char(bit32.bxor(string.byte(p), math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1))
                                     end),
-                                    bit32.bxor(remoteId + 909090, Net.seed:InvokeServer() * 2),
+                                    bit32.bxor(rI + 909090, Net.seed:InvokeServer() * 2),
                                     _Head, BladeHits
                                 )
                             end)
@@ -1437,27 +1525,6 @@ local fastAttackLoop = (function()
                         if Config.RemoveAnimationFast and CancelEquipAnim then
                             pcall(function() CancelEquipAnim:FireServer() end)
                         end
-                    end
-                    if Config.BypassFastAttack and remoteEvent then
-                        task.spawn(function()
-                            pcall(function()
-                                local netLib2 = State.NetLib
-                                if type(netLib2) ~= "table" then
-                                    pcall(function() netLib2 = require(Net) end)
-                                    State.NetLib = netLib2
-                                end
-                                if netLib2 and netLib2.RemoteEvent then
-                                    netLib2:RemoteEvent('RegisterHit', true)
-                                end
-                                cloneref(remoteEvent):FireServer(
-                                    string.gsub('RE/RegisterHit', '.', function(p)
-                                        return string.char(bit32.bxor(string.byte(p), math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1))
-                                    end),
-                                    bit32.bxor(remoteId + 909090, Net.seed:InvokeServer() * 2),
-                                    _Head, BladeHits
-                                )
-                            end)
-                        end)
                     end
                     end
                 end
@@ -1526,34 +1593,30 @@ local cleanBringBodyPos = (function(mob)
     LPH_ATTRIBUTES(VM(NONE))
     local bp = bringBodyPositions[mob]
     if typeof(bp) == "Instance" then
-        pcall(function()
-            if bp.Parent then bp:Destroy() end
-        end)
+        if bp.Parent then bp:Destroy() end
     end
     bringBodyPositions[mob] = nil
     bringSlots[mob] = nil
     bringLocked[mob] = nil
-    pcall(function()
+    do
         local mhrp = mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart)
         if mhrp then
             mhrp.AssemblyLinearVelocity  = Vector3.zero
             mhrp.AssemblyAngularVelocity = Vector3.zero
         end
-    end)
-    pcall(function()
+    end
+    do
         local hum = mob:FindFirstChildOfClass("Humanoid")
         if hum then
             hum.WalkSpeed = 16
         end
-    end)
-    pcall(function()
-        for _, part in ipairs(mob:GetDescendants()) do
-            if part:IsA("BasePart") then
-                part.CanCollide = true
-                part.CollisionGroup = "Default"
-            end
+    end
+    for _, part in ipairs(mob:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = true
+            part.CollisionGroup = "Default"
         end
-    end)
+    end
 end)
 
 local isFakeMobName = (function()
@@ -1574,21 +1637,45 @@ local isFakeMobName = (function()
         return false
     end
 end)()
+State._MobInfo = setmetatable({}, { __mode = "k" })
+State._getMobInfo = function(mob)
+    local info = State._MobInfo[mob]
+    local name = mob.Name
+    if info and info.name == name
+        and info.hrp and info.hrp.Parent ~= nil
+        and info.hum and info.hum.Parent ~= nil
+        and not info.hrpIsPrimary then
+        return info
+    end
+    info = info or {}
+    info.name = name
+    info.lowerName = string.lower(name or "")
+    info.isFake = isFakeMobName(name)
+    info.nameIgnored = (name == "Blank Buddy") or (name == "Player") or isShadow(name)
+        or string.find(info.lowerName, "blank buddy", 1, true) ~= nil
+        or string.find(info.lowerName, "blankbuddy", 1, true) ~= nil
+    info.hrpIsPrimary = (mob:FindFirstChild("HumanoidRootPart") == nil)
+    info.hrp = mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart) or nil
+    info.hum = mob:FindFirstChildOfClass("Humanoid")
+    State._MobInfo[mob] = info
+    return info
+end
 local isRealMob = (function(mob)
     LPH_ATTRIBUTES(VM(NONE))
     if not mob or not mob.Parent then return false end
     if not mob:IsA("Model") then return false end
 
     local ok, result = pcall(function()
-        if isFakeMobName(mob.Name) then return false end
+        local info = State._getMobInfo(mob)
+        if info.isFake then return false end
         if isIgnoredMob(mob) then return false end
         if Players:GetPlayerFromCharacter(mob) then return false end
         if mob:GetAttribute("Friendly") == true then return false end
         if mob:GetAttribute("Dead") == true then return false end
         if mob:GetAttribute("Sunk") == true then return false end
-        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local hum = info.hum
         if not hum or hum.Health <= 0 then return false end
-        local root = mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart)
+        local root = info.hrp
         if not root or not root:IsA("BasePart") then return false end
         if root.Position.Y < -500 then return false end
         return true
@@ -1646,18 +1733,20 @@ local getLiveMobs = (function(myPos, range)
     if boss then folders[#folders + 1] = boss end
     if chars and CONFIG.BringScanCharacters ~= false then folders[#folders + 1] = chars end
     local list = {}
+    local rangeSq = range * range
     for _, folder in ipairs(folders) do
         if folder then
             for _, mob in ipairs(mobModels(folder)) do
                 if isRealMob(mob) then
-                    local mobHRP = mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart)
+                    local mobHRP = State._getMobInfo(mob).hrp
                     if mobHRP then
                         local p = mobHRP.Position
-
-                        local dxz = Vector2.new(p.X - myPos.X, p.Z - myPos.Z).Magnitude
+                        local dx = p.X - myPos.X
+                        local dz = p.Z - myPos.Z
+                        local dxzSq = dx * dx + dz * dz
                         local dy  = math.abs(p.Y - myPos.Y)
-                        if dxz == dxz and dxz <= range and dy <= 1200 then
-                            table.insert(list, { mob = mob, hrp = mobHRP, dist = dxz })
+                        if dxzSq == dxzSq and dxzSq <= rangeSq and dy <= 1200 then
+                            table.insert(list, { mob = mob, hrp = mobHRP, dist = math.sqrt(dxzSq) })
                         end
                     end
                 end
@@ -1674,17 +1763,20 @@ local getMobBelowPlayer = (function(myPos, threshold)
     local enemies0, boss0 = getMobFolders()
     if enemies0 then folders[#folders + 1] = enemies0 end
     if boss0 then folders[#folders + 1] = boss0 end
-    local best, bestDist = nil, threshold
+    local best, bestDistSq = nil, threshold * threshold
     for _, folder in ipairs(folders) do
         if folder then
             for _, mob in ipairs(mobModels(folder)) do
                 if isRealMob(mob) then
-                    local mobHRP = mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart)
-                    local xzDist = mobHRP
-                        and Vector2.new(mobHRP.Position.X - myPos.X, mobHRP.Position.Z - myPos.Z).Magnitude
-                    if xzDist and xzDist == xzDist and xzDist < bestDist then
-                        bestDist = xzDist
-                        best = mob
+                    local mobHRP = State._getMobInfo(mob).hrp
+                    if mobHRP then
+                        local dx = mobHRP.Position.X - myPos.X
+                        local dz = mobHRP.Position.Z - myPos.Z
+                        local xzDistSq = dx * dx + dz * dz
+                        if xzDistSq == xzDistSq and xzDistSq < bestDistSq then
+                            bestDistSq = xzDistSq
+                            best = mob
+                        end
                     end
                 end
             end
@@ -1694,7 +1786,7 @@ local getMobBelowPlayer = (function(myPos, threshold)
 end)
 -- [A2] Hoist the two per-tick closures out of applyToMob into named functions.
 --      Statements and their order are unchanged; only closure allocation is gone.
-local function applyMobMotion(mhrp, bp, isLocked, maxSpeed, center, pos, mag, targetPos)
+local function applyMobMotion(mhrp, bp, isLocked, maxSpeed, center, pos, mag, targetPos, brakeDist, brakeMinSpeed)
     mhrp.AssemblyAngularVelocity = Vector3.zero
     if isLocked then
         if mag <= 1.5 then
@@ -1716,9 +1808,8 @@ local function applyMobMotion(mhrp, bp, isLocked, maxSpeed, center, pos, mag, ta
             end
         else
             local capSpeed = maxSpeed
-            local brakeDist = tonumber(CONFIG.BringBrakeDist) or 100
             if mag < brakeDist then
-                capSpeed = math.max(maxSpeed * (mag / brakeDist), tonumber(CONFIG.BringBrakeMinSpeed) or 30)
+                capSpeed = math.max(maxSpeed * (mag / brakeDist), brakeMinSpeed)
             end
             local v = mhrp.AssemblyLinearVelocity
             if v.Magnitude > capSpeed then
@@ -1831,7 +1922,7 @@ local bringMonsterLoop = (function()
             local a = i * GOLDEN
             return Vector3.new(center.X + math.cos(a) * r, center.Y, center.Z + math.sin(a) * r)
         end
-        local function applyToMob(mob, mhrp, center, pileY, now)
+        local function applyToMob(mob, mhrp, center, pileY, now, brakeDist, brakeMinSpeed, belowFloorY, fallRescueY)
             local pos = mhrp.Position
             mobSeenAt[mob] = now
             if pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z then
@@ -1860,14 +1951,14 @@ local bringMonsterLoop = (function()
             local fresh = false
             if typeof(bp) ~= "Instance" or not bp.Parent then
                 if typeof(bp) == "Instance" then
-                    pcall(function() bp:Destroy() end)
+                    bp:Destroy()
                 end
                 bp = Instance.new("BodyPosition")
                 bp.Name     = "DungeonBringBodyPos"
                 bp.MaxForce = FORCE_V
 
                 local mMass = 1
-                pcall(function() mMass = mhrp.AssemblyMass or 1 end)
+                mMass = mhrp.AssemblyMass or 1
                 if type(mMass) ~= "number" or mMass ~= mMass or mMass < 1 then mMass = 1 end
                 bp.P        = P_CONST * math.clamp(mMass, 1, 6)
                 bp.D        = D_CONST
@@ -1876,31 +1967,27 @@ local bringMonsterLoop = (function()
                 bringBodyPositions[mob] = bp
                 bringLocked[mob] = nil
                 fresh = true
-                pcall(function()
-                    for _, part in ipairs(mob:GetDescendants()) do
-                        if part:IsA("BasePart") then
-                            part.CollisionGroup = "DungeonBringMobs"
-                        end
+                for _, part in ipairs(mob:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        part.CollisionGroup = "DungeonBringMobs"
                     end
-                end)
+                end
             end
             if not bringLocked[mob] and CONFIG.BringPassWall == true then
                 local cat = mobCollideAt[mob]
                 if fresh or not cat or (now - cat) > 2 then
                     mobCollideAt[mob] = now
-                    pcall(function()
-                        for _, part in ipairs(mob:GetDescendants()) do
-                            if part:IsA("BasePart") and part.CanCollide then
-                                part.CanCollide = false
-                            end
+                    for _, part in ipairs(mob:GetDescendants()) do
+                        if part:IsA("BasePart") and part.CanCollide then
+                            part.CanCollide = false
                         end
-                    end)
+                    end
                 end
             end
 
             if not bringLocked[mob] then
                 local fyR = State.FloorY
-                local rescueMargin = tonumber(CONFIG.BringFallRescueY) or 40
+                local rescueMargin = fallRescueY
                 local outY = (fyR ~= nil) and (pos.Y < fyR - rescueMargin)
                 local dxR, dzR = pos.X - center.X, pos.Z - center.Z
                 local outXZ = (dxR * dxR + dzR * dzR) > 4000000
@@ -1922,7 +2009,7 @@ local bringMonsterLoop = (function()
             end
             local owned = ownedPre
             local anch = false
-            pcall(function() anch = (mhrp.Anchored == true) end)
+            anch = (mhrp.Anchored == true)
             local lockPos = bringLockPos[mob]
             local targetPos
             local destPos
@@ -1942,7 +2029,7 @@ local bringMonsterLoop = (function()
                 local dyL = pileY - lockPos.Y
                 local fyL = State.FloorY
                 local belowL = (fyL ~= nil)
-                    and (lockPos.Y < fyL - (tonumber(CONFIG.BringBelowFloorY) or 25))
+                    and (lockPos.Y < fyL - belowFloorY)
                 if math.abs(dyL) > 1 and (math.abs(dyL) <= 600 or belowL) then
                     lockPos = Vector3.new(lockPos.X, lockPos.Y + dyL * 0.15, lockPos.Z)
                 end
@@ -1958,7 +2045,7 @@ local bringMonsterLoop = (function()
                 local ty = pos.Y
                 local fyA = State.FloorY
                 local belowA = (fyA ~= nil)
-                    and (pos.Y < fyA - (tonumber(CONFIG.BringBelowFloorY) or 25))
+                    and (pos.Y < fyA - belowFloorY)
                 if CONFIG.BringUnifyY ~= false or belowA then
                     local dy0 = pileY - pos.Y
                     if math.abs(dy0) <= Y_FLAT or belowA then ty = pileY end
@@ -1980,19 +2067,14 @@ local bringMonsterLoop = (function()
                 if not bringLocked[mob] then
                     if mag <= LOCK_DIST then
                         bringLocked[mob] = true
-                        pcall(function()
-                            bp.P = LOCK_P
-
-                            mhrp.AssemblyLinearVelocity = Vector3.zero
-                        end)
+                        bp.P = LOCK_P
+                        mhrp.AssemblyLinearVelocity = Vector3.zero
                         if CONFIG.BringRestoreCollideOnLock ~= false then
-                            pcall(function()
-                                for _, part in ipairs(mob:GetDescendants()) do
-                                    if part:IsA("BasePart") and not part.CanCollide then
-                                        part.CanCollide = true
-                                    end
+                            for _, part in ipairs(mob:GetDescendants()) do
+                                if part:IsA("BasePart") and not part.CanCollide then
+                                    part.CanCollide = true
                                 end
-                            end)
+                            end
                             mobCollideAt[mob] = nil
                         end
 
@@ -2074,7 +2156,7 @@ local bringMonsterLoop = (function()
                 end
             end
             mobLastD[mob] = mag
-            pcall(applyMobMotion, mhrp, bp, bringLocked[mob] == true, MAX_SPEED, center, pos, mag, targetPos)
+            pcall(applyMobMotion, mhrp, bp, bringLocked[mob] == true, MAX_SPEED, center, pos, mag, targetPos, brakeDist, brakeMinSpeed)
             if fresh or (now - (mobWalkAt[mob] or 0) >= 0.5) then
                 mobWalkAt[mob] = now
                 pcall(applyMobWalkSpeed, mob, mobHum, mhrp)
@@ -2093,6 +2175,7 @@ local bringMonsterLoop = (function()
 
         local function scanFloorMobs(myPos, range)
             local out = {}
+            local rangeSq = range * range
             local mapObj = workspace:FindFirstChild("Map")
             local dungeonObj = mapObj and mapObj:FindFirstChild("Dungeon")
             local floorModel = dungeonObj and dungeonObj:FindFirstChild(tostring(State.LockedLevel))
@@ -2105,11 +2188,14 @@ local bringMonsterLoop = (function()
                     local isModel = child:IsA("Model")
                     if isModel and child:FindFirstChildOfClass("Humanoid") then
                         if isRealMob(child) then
-                            local h3 = child:FindFirstChild("HumanoidRootPart") or (child:IsA("Model") and child.PrimaryPart)
+                            local h3 = State._getMobInfo(child).hrp
                             if h3 and h3.Position then
-                                local d = (h3.Position - myPos).Magnitude
-                                if d == d and d <= range then
-                                    out[#out + 1] = { mob = child, hrp = h3, dist = d }
+                                local dx = h3.Position.X - myPos.X
+                                local dy = h3.Position.Y - myPos.Y
+                                local dz = h3.Position.Z - myPos.Z
+                                local dSq = dx * dx + dy * dy + dz * dz
+                                if dSq == dSq and dSq <= rangeSq then
+                                    out[#out + 1] = { mob = child, hrp = h3, dist = math.sqrt(dSq) }
                                 end
                             end
                         end
@@ -2123,30 +2209,20 @@ local bringMonsterLoop = (function()
             return out
         end
 
-        State.BringWorkers = State.BringWorkers or setmetatable({}, { __mode = "k" })
         State.BringCtx     = State.BringCtx or { center = nil, pileY = 0 }
-        local bringWorkers = State.BringWorkers
-        local function ensureBringWorker(mob, mhrp)
-            if bringWorkers[mob] then return end
-            bringWorkers[mob] = true
-            task.spawn(function()
-                repeat
-                    local cx = State.BringCtx
-                    if cx.center then
-                        pcall(applyToMob, mob, mhrp, cx.center, cx.pileY, os.clock())
-                    end
-                    task.wait(0.04)
-                until not (scriptRunning and mob.Parent and bringBodyPositions[mob])
-                bringWorkers[mob] = nil
-            end)
-        end
         while scriptRunning do
             local frameStart = os.clock()
             local now = frameStart
+            local tickBrakeDist = tonumber(CONFIG.BringBrakeDist) or 100
+            local tickBrakeMinSpeed = tonumber(CONFIG.BringBrakeMinSpeed) or 30
+            local tickBelowFloorY = tonumber(CONFIG.BringBelowFloorY) or 25
+            local tickFallRescueY = tonumber(CONFIG.BringFallRescueY) or 40
             local curFloor = State.LockedLevel
             if curFloor ~= lastBringFloor then
                 lastBringFloor = curFloor
 
+                table.clear(State.RuntimeIgnored)
+                table.clear(State.RuntimeIgnoredAt)
                 mobCache, mobCacheAt = nil, 0
                 State.BringHoldPoint    = nil
                 State.BringGatherCenter = nil
@@ -2265,7 +2341,7 @@ local bringMonsterLoop = (function()
                         end
                         if #mobCache > 1 then
                             local fyS = State.FloorY
-                            local mS = tonumber(CONFIG.BringBelowFloorY) or 25
+                            local mS = tickBelowFloorY
                             table.sort(mobCache, function(a, b)
                                 if fyS then
                                     local ab = (a.hrp and a.hrp.Position.Y < fyS - mS) and true or false
@@ -2341,6 +2417,7 @@ local bringMonsterLoop = (function()
                                 mobHpWatch[soleMob] = { hp = soleHum.Health, at = now }
                             elseif now - rec.at >= 8 then
                                 State.RuntimeIgnored[soleMob] = true
+                                State.RuntimeIgnoredAt[soleMob] = now
                                 mobHpWatch[soleMob] = nil
                                 mobCache = nil
                                 warn("[聚怪] 最後一隻 8 秒不掉血，已自動略過：" .. tostring(soleMob.Name))
@@ -2467,13 +2544,17 @@ local bringMonsterLoop = (function()
                     local pinnedCount = 0
 
                     local workerCount = 0
-                    for _ in pairs(bringWorkers) do workerCount = workerCount + 1 end
+                    for _ in pairs(bringBodyPositions) do workerCount = workerCount + 1 end
                     local workerFull = workerCount >= 150
+                    local function driveMobDirect(mob, mhrp)
+                        return pcall(applyToMob, mob, mhrp, center, pileY, now, tickBrakeDist, tickBrakeMinSpeed, tickBelowFloorY, tickFallRescueY)
+                    end
                     for i = 1, #mobs do
                         local entry = mobs[i]
                         local mob, mhrp = entry.mob, entry.hrp
                         if bringLocked[mob] and mob.Parent and mhrp and mhrp.Parent then
                             held = held + 1
+                            driveMobDirect(mob, mhrp)
                             continue
                         end
                         if mhrp and mhrp.Parent and mob.Parent then
@@ -2504,14 +2585,15 @@ local bringMonsterLoop = (function()
                                 ).Magnitude <= 400
                                 local fyB = State.FloorY
                                 local belowB = (fyB ~= nil)
-                                    and (mhrp.Position.Y < fyB - (tonumber(CONFIG.BringBelowFloorY) or 25))
+                                    and (mhrp.Position.Y < fyB - tickBelowFloorY)
                                 if skipBoss then
 
                                 elseif belowB then
                                     if bringLocked[mob] then
                                         held = held + 1
+                                        driveMobDirect(mob, mhrp)
                                     elseif not workerFull then
-                                        ensureBringWorker(mob, mhrp)
+                                        driveMobDirect(mob, mhrp)
                                         held = held + 1
                                     end
                                 elseif math.abs(dy) > Y_BAND and not nearXZ then
@@ -2520,8 +2602,9 @@ local bringMonsterLoop = (function()
 
                                     if bringLocked[mob] then
                                         held = held + 1
+                                        driveMobDirect(mob, mhrp)
                                     elseif not workerFull then
-                                        ensureBringWorker(mob, mhrp)
+                                        driveMobDirect(mob, mhrp)
                                         held = held + 1
                                     end
                                 end
@@ -3120,16 +3203,23 @@ local getOneShotEnemies = (function(hrp)
     for _, folder in ipairs(folders) do
         if folder then
             for _, e in ipairs(folder:GetChildren()) do
-                if e:IsA("Model") and not e.Name:lower():find("blank") then
-                    local isBossE = (e:GetAttribute("IsBoss") == true)
-                        or (e:GetAttribute("RaidBoss") == true)
-                    if isBossE or not isIgnoredMob(e) then
-                        local ehrp = e:FindFirstChild("HumanoidRootPart") or (e:IsA("Model") and e.PrimaryPart)
-                        local hum = e:FindFirstChildOfClass("Humanoid")
-                        local cap = isBossE and 8000 or 800
-                        if ehrp and hum and hum.Health > 0
-                            and (ehrp.Position - hrp.Position).Magnitude <= cap then
-                            table.insert(valid, e)
+                if e:IsA("Model") then
+                    local info = State._getMobInfo(e)
+                    if not string.find(info.lowerName, "blank", 1, true) then
+                        local isBossE = (e:GetAttribute("IsBoss") == true)
+                            or (e:GetAttribute("RaidBoss") == true)
+                        if isBossE or not isIgnoredMob(e) then
+                            local ehrp = info.hrp
+                            local hum = info.hum
+                            local cap = isBossE and 8000 or 800
+                            if ehrp and hum and hum.Health > 0 then
+                                local dx = ehrp.Position.X - hrp.Position.X
+                                local dy = ehrp.Position.Y - hrp.Position.Y
+                                local dz = ehrp.Position.Z - hrp.Position.Z
+                                if dx * dx + dy * dy + dz * dz <= cap * cap then
+                                    table.insert(valid, e)
+                                end
+                            end
                         end
                     end
                 end
@@ -3233,8 +3323,9 @@ local doOneShotOnTarget = (function(tar, hrp)
     else
         targetPos = tarHrp.Position + Vector3.new(0, getAboveMonsterOffset(), 0)
     end
-    flyTo(CFrame.new(targetPos), tweenSpeed())
-    local maxWait = math.clamp((hrp.Position - targetPos).Magnitude / math.max(1, tweenSpeed()) + 3, 4, 20)
+    local oneShotSpeed = tweenSpeed()
+    flyTo(CFrame.new(targetPos), oneShotSpeed)
+    local maxWait = math.clamp((hrp.Position - targetPos).Magnitude / math.max(1, oneShotSpeed) + 3, 4, 20)
     local arriveStart = tick()
     local lastReissue = tick()
     local arrived = false
@@ -3249,7 +3340,7 @@ local doOneShotOnTarget = (function(tar, hrp)
         if tick() - arriveStart > maxWait then return false end
         if tick() - lastReissue > 0.5 then
             lastReissue = tick()
-            flyTo(CFrame.new(targetPos), tweenSpeed())
+            flyTo(CFrame.new(targetPos), oneShotSpeed)
         end
         task.wait(0.05)
     end
@@ -3445,7 +3536,7 @@ local function autoReturnInDungeon()
 end
 local AUTO_RETURN_READY_DELAY = 0.75
 local AUTO_RETURN_DEADLINE = 90
-local AUTO_RETURN_RETRY_GAP = 5
+local AUTO_RETURN_RETRY_GAP = 3
 local AUTO_RETURN_LOBBY_CONFIRM = 2
 local function autoReturnReset()
     autoReturn.pending = nil
@@ -3453,7 +3544,9 @@ local function autoReturnReset()
 end
 local function autoReturnNewRun()
     autoReturnReset()
-    autoReturn.finalFired = false
+    autoReturn.finalFired   = false
+    autoReturn.finalAttempts = 0
+    autoReturn.finalSentAt  = nil
 end
 local function autoReturnArm(source)
     if not scriptRunning or not Config.AutoReturnToHub then return end
@@ -3573,10 +3666,18 @@ local autoReturnStep = (function()
         local okT, vT = pcall(function() return hubRem:GetAttribute("Timer") end)
         timerVal = okT and vT or nil
     end
+    if hubRem and inDungeon and not autoReturn.remSeen then
+        autoReturnArm("ReturnToHub 物件出現")
+    end
+    autoReturn.remSeen = (hubRem ~= nil)
     if type(timerVal) == "number" and timerVal >= 0 then
         if not autoReturn.timerWasOn then autoReturnArm("Timer 倒數") end
     end
     autoReturn.timerWasOn = (type(timerVal) == "number" and timerVal >= 0)
+    if autoReturn.finalSentAt and not inDungeon then
+        autoReturn.finalFired  = true
+        autoReturn.finalSentAt = nil
+    end
     local pending = autoReturn.pending
     if not pending then return end
     local now = os.clock()
@@ -3614,15 +3715,18 @@ task.spawn(autoReturnLoop)
 local function autoHubEndRun()
     if autoReturn.finalFired then return false, "這一場已打過結束返回" end
     autoReturnReset()
+    autoReturn.finalAttempts = (autoReturn.finalAttempts or 0) + 1
     local ok = autoReturnFire()
-    if not ok then return false, "FireServer 失敗" end
-    autoReturn.finalFired = true
+    if not ok then return false, "ReturnToHub 尚未出現" end
+    autoReturn.finalSentAt = os.clock()
     autoRoleWrite("true")
     autoRole.mode = "start"
     autoRole.nextCheck = 0
     return true
 end
 AutoHub.allows = autoRoleAllows
+AutoHub.resolveRemote = autoReturnResolveRemote
+AutoHub.state = autoReturn
 AutoHub.endRun = autoHubEndRun
 AutoHub.switchFile = AUTO_ROLE_SWITCH_FILE
 AutoHub.supported = autoRoleSupported
@@ -5802,43 +5906,7 @@ addToggle("自動完成地下城", function() return State.AutoFarm end, functio
         if State.FlyWatchdog then pcall(task.cancel, State.FlyWatchdog); State.FlyWatchdog = nil end
     else
         disableQuantumAttack()
-        -- ===== 還原角色物理（原本完全沒做，導致關閉後下落變慢）=====
-        pcall(stopFly)
-        pcall(function() if type(stopSteppedCanCollide) == "function" then stopSteppedCanCollide() end end)
-        pcall(function()
-            local c = player and player.Character
-            local r = c and c:FindFirstChild("HumanoidRootPart")
-            local hd = c and c:FindFirstChild("Head")
-            local h = c and c:FindFirstChildOfClass("Humanoid")
-            -- 銷毀所有殘留的力學約束（FlyVelocity 是無限力 BodyVelocity，會抵消重力）
-            if r then
-                for _, n in ipairs({ "FlyVelocity", "PadBodyClip" }) do
-                    local o = r:FindFirstChild(n)
-                    if o then o:Destroy() end
-                end
-                r.AssemblyLinearVelocity  = Vector3.zero
-                r.AssemblyAngularVelocity = Vector3.zero
-            end
-            if hd then
-                local nv = hd:FindFirstChild("NightVelocity")
-                if nv then nv:Destroy() end
-            end
-            -- 還原碰撞（startSteppedCanCollide 會把角色所有部件設成 CanCollide=false）
-            if c then
-                for _, part in ipairs(c:GetDescendants()) do
-                    if part:IsA("BasePart") then
-                        part.CanCollide = (part.Name ~= "HumanoidRootPart")
-                    end
-                end
-            end
-            -- 還原 Humanoid 狀態
-            if h and h.Health > 0 then
-                h.PlatformStand = false
-                if h:GetState() == Enum.HumanoidStateType.Physics then
-                    h:ChangeState(Enum.HumanoidStateType.Running)
-                end
-            end
-        end)
+        pcall(restoreCharacterPhysics)
         -- ===== 持續看守：AutoFarm 關著期間，每 0.2s 清掉任何被主迴圈重建的懸浮約束 =====
         if State.FlyWatchdog then pcall(task.cancel, State.FlyWatchdog) end
         State.FlyWatchdog = task.spawn(function()
@@ -5853,10 +5921,15 @@ addToggle("自動完成地下城", function() return State.AutoFarm end, functio
                         if fv then fv:Destroy() end
                         local pc = r:FindFirstChild("PadBodyClip")
                         if pc then pc:Destroy() end
+                        local fb = r:FindFirstChild("FollowBodyPos")
+                        if fb then fb:Destroy() end
                     end
                     if hd then
                         local nv = hd:FindFirstChild("NightVelocity")
                         if nv then nv:Destroy() end
+                    end
+                    if not State._steppedActive then
+                        State._restoreCharCollide(c)
                     end
                     if h and h.Health > 0 then
                         if h.PlatformStand then h.PlatformStand = false end
@@ -6395,7 +6468,26 @@ local mainLoop = (function()
     local orbitCenter   = nil
     local hoverBaseY    = nil
     local orbitArrived  = false
-    local function orbitOffset()
+    local floorGeoCache = setmetatable({}, { __mode = "k" })
+    local function getFloorGeo(lv)
+        local nowG = os.clock()
+        local g = floorGeoCache[lv]
+        if g and (nowG - g.at) < 5 then return g.center, g.extents end
+        local ok, center, extents = pcall(function()
+            return lv:GetPivot().Position, lv:GetExtentsSize()
+        end)
+        if not ok or not center then return nil, nil end
+        floorGeoCache[lv] = { center = center, extents = extents, at = nowG }
+        return center, extents
+    end
+    local lastStatusTitle = nil
+    local function setStatusTitle(text)
+        if text ~= lastStatusTitle then
+            lastStatusTitle = text
+            statusLabel:SetTitle(text)
+        end
+    end
+    local function orbitOffset(jitOverride)
         LPH_ATTRIBUTES(VM(NONE))
         local now = os.clock()
         local dt = math.clamp(now - orbitLastTick, 0, 0.5)
@@ -6403,7 +6495,7 @@ local mainLoop = (function()
         orbitAngle = orbitAngle + dt * ORBIT_SPEED
         if orbitAngle > math.pi * 2 then orbitAngle = orbitAngle - math.pi * 2 end
         local bob = orbitArrived
-        local jit = tonumber(CONFIG.CombatOrbitJitter) or 0
+        local jit = jitOverride or tonumber(CONFIG.CombatOrbitJitter) or 0
         local jx, jy, jz = 0, 0, 0
         if jit > 0 then
             jx = (math.random() * 2 - 1) * jit
@@ -6467,6 +6559,11 @@ local mainLoop = (function()
     while scriptRunning do
         task.wait(0.15)
         getRef()
+        local tickFlySpeed = tweenSpeed()
+        local tickPathJit = tonumber(CONFIG.FlyPathJitter) or 0
+        local tickOrbitJitter = tonumber(CONFIG.CombatOrbitJitter) or 0
+        local tickMap = workspace:FindFirstChild("Map")
+        local tickDungeon = tickMap and tickMap:FindFirstChild("Dungeon")
 
         pcall(BossFloors.Refresh)
         if not character or not hrp or not humanoid or humanoid.Health <= 0 then
@@ -6475,9 +6572,8 @@ local mainLoop = (function()
             State.StatusText = T("等待角色重生...", "Waiting for respawn...")
             do
 
-            local m0 = workspace:FindFirstChild("Map")
-            local inDungeonNow = (m0 and m0:FindFirstChild("Dungeon")) ~= nil
-            statusLabel:SetTitle(
+            local inDungeonNow = tickDungeon ~= nil
+            setStatusTitle(
                 followingPlayerNow
                     and (T("跟隨玩家 | 狀態：", "Following | Status: ") .. tostring(State.StatusText))
                     or ((not inDungeonNow)
@@ -6496,7 +6592,6 @@ local mainLoop = (function()
             State.WideScan = false
             State.FindingNextFloor = false
             if currentTween then pcall(function() currentTween:Cancel() end); currentTween = nil end
-            currentFlyCFrame = nil
             lastFlyTarget = nil
             lastFlyDist = nil
         end
@@ -6515,7 +6610,6 @@ local mainLoop = (function()
                     stuckFor = 0
                     pcall(function() if currentTween then currentTween:Cancel() end end)
                     currentTween = nil
-                    currentFlyCFrame = nil
                     lastFlyTarget = nil
                     lastFlyDist = nil
                     pcall(function()
@@ -6534,7 +6628,7 @@ local mainLoop = (function()
                     end)
                     lastTargetPos = nil
 
-                    pcall(function() flyTo(CFrame.new(goal), tweenSpeed()) end)
+                    pcall(function() flyTo(CFrame.new(goal), tickFlySpeed, nil, tickPathJit) end)
                 end
             else
                 stuckFor = 0
@@ -6548,10 +6642,8 @@ local mainLoop = (function()
             for _, lv in pairs(dungeon:GetChildren()) do
                 local n = tonumber(lv.Name)
                 if n and lv:IsA("Model") then
-                    local ok, center, extents = pcall(function()
-                        return lv:GetPivot().Position, lv:GetExtentsSize()
-                    end)
-                    if ok and center then
+                    local center, extents = getFloorGeo(lv)
+                    if center then
                         local radius = math.max(extents.X, extents.Z) * 0.5 + 300
                         local dx = hrp.Position.X - center.X
                         local dy = hrp.Position.Y - center.Y
@@ -6604,10 +6696,8 @@ local mainLoop = (function()
             and State.LockedLevel and (tick() - enterRoomTime) > 5 then
             local floorModel = dungeon and dungeon:FindFirstChild(tostring(State.LockedLevel))
             if floorModel and (os.clock() - lastVoidRescue) > 2 then
-                local ok, floorPos, extents = pcall(function()
-                    return floorModel:GetPivot().Position, floorModel:GetExtentsSize()
-                end)
-                if ok and floorPos then
+                local floorPos, extents = getFloorGeo(floorModel)
+                if floorPos then
                     local bottomY = floorPos.Y - ((extents and extents.Y or 0) * 0.5)
                     if hrp.Position.Y < bottomY - 150 then
                         lastVoidRescue = os.clock()
@@ -6619,7 +6709,7 @@ local mainLoop = (function()
                             landing = Vector3.new(floorPos.X, upY, floorPos.Z)
                         end
                         State.StatusText = T("掉到樓層下方，飛回場內...", "Below the floor, returning...")
-                        pcall(function() flyTo(CFrame.new(landing), CONFIG.BringFlySpeed) end)
+                        pcall(function() flyTo(CFrame.new(landing), CONFIG.BringFlySpeed, nil, tickPathJit) end)
                         continue
                     end
                 end
@@ -6630,6 +6720,7 @@ local mainLoop = (function()
         if followingPlayerNow then
             State.StatusText = T("跟隨玩家中...", "Following selected player...")
         elseif State.AutoFarm then
+            State._offRestored = false
 
             local nowE = os.clock()
             local ef = State.EnemiesDir
@@ -6659,18 +6750,30 @@ local mainLoop = (function()
             local unGatheredTarget, unGatheredDist = nil, math.huge
 
             local scanRange = State.WideScan and WIDE_SCAN_RANGE or 1200
+            local scanRangeSq = scanRange * scanRange
             local currentFloorModel = nil
             do
-                local mapObj = workspace:FindFirstChild("Map")
-                local dungeonObj = mapObj and mapObj:FindFirstChild("Dungeon")
+                local dungeonObj = tickDungeon
                 if dungeonObj then
                     currentFloorModel = dungeonObj:FindFirstChild(tostring(State.LockedLevel))
                 end
+            end
+            local floorCenter, floorExtents = nil, nil
+            if currentFloorModel then floorCenter, floorExtents = getFloorGeo(currentFloorModel) end
+            local function floorContains(pos)
+                if not floorCenter or not floorExtents then
+                    return isPointInFloorXZ(currentFloorModel, pos)
+                end
+                local hx = floorExtents.X * 0.5 + 800
+                local hz = floorExtents.Z * 0.5 + 800
+                return math.abs(pos.X - floorCenter.X) <= hx
+                    and math.abs(pos.Z - floorCenter.Z) <= hz
             end
             if #enemyList > 0 then
 
                 for _, npc in ipairs(enemyList) do
                     if isIgnoredMob(npc) then continue end
+                    if State.isStalledMob(npc) then continue end
                     local npcHum  = npc:FindFirstChild("Humanoid")
 
                     local npcRoot = npc:FindFirstChild("HumanoidRootPart")
@@ -6680,14 +6783,18 @@ local mainLoop = (function()
                         and not npc:GetAttribute("Dead")
                     then
                         if currentFloorModel and not State.WideScan then
-                            if not isPointInFloorXZ(currentFloorModel, npcRoot.Position) then
+                            if not floorContains(npcRoot.Position) then
                                 continue
                             end
                         end
-                        local d = (npcRoot.Position - hrp.Position).Magnitude
-                        if d > scanRange then continue end
+                        local dx = npcRoot.Position.X - hrp.Position.X
+                        local dy = npcRoot.Position.Y - hrp.Position.Y
+                        local dz = npcRoot.Position.Z - hrp.Position.Z
+                        local d2 = dx * dx + dy * dy + dz * dz
+                        if d2 > scanRangeSq then continue end
+                        local d = math.sqrt(d2)
 
-                        local pyroLow = string.lower(npc.Name or "")
+                        local pyroLow = State._getMobInfo(npc).lowerName
                         local isPyro = string.find(pyroLow, "pyro", 1, true) ~= nil
                             or npc:FindFirstChild("FlameVisionGoggles") ~= nil
                         local pyroHP = npcHum.Health
@@ -6736,6 +6843,37 @@ local mainLoop = (function()
                 end
             end
 
+            local fallbackTarget, fallbackDist = nil, math.huge
+            if not closest and not gatheredTarget and not unGatheredTarget and not bestProp then
+                for _, npc in ipairs(enemyList) do
+                    if npc.Name == "Blank Buddy" or isShadow(npc.Name) then continue end
+                    if npc.Name == "Player" then continue end
+                    local fHum = npc:FindFirstChild("Humanoid")
+                    local fRoot = npc:FindFirstChild("HumanoidRootPart")
+                    if not fRoot and npc:IsA("Model") then fRoot = npc.PrimaryPart end
+                    if fHum and fHum.Health > (Config.HealthMobThreshold or 0)
+                        and fRoot and fRoot:IsDescendantOf(workspace)
+                        and not npc:GetAttribute("Dead")
+                    then
+                        if currentFloorModel and not State.WideScan then
+                            if not floorContains(fRoot.Position) then
+                                continue
+                            end
+                        end
+                        local fdx = fRoot.Position.X - hrp.Position.X
+                        local fdy = fRoot.Position.Y - hrp.Position.Y
+                        local fdz = fRoot.Position.Z - hrp.Position.Z
+                        local fd2 = fdx * fdx + fdy * fdy + fdz * fdz
+                        if fd2 > scanRangeSq then continue end
+                        local fd = math.sqrt(fd2)
+                        if fd <= scanRange and fd < fallbackDist then
+                            fallbackDist = fd
+                            fallbackTarget = fRoot
+                        end
+                    end
+                end
+            end
+
             local target
 
             local gatheredCount = 0
@@ -6744,8 +6882,10 @@ local mainLoop = (function()
                 target = gatheredTarget
             elseif unGatheredTarget then
                 target = unGatheredTarget
-            else
+            elseif closest then
                 target = closest
+            else
+                target = fallbackTarget
             end
             local targetIsProp = false
 
@@ -6822,7 +6962,7 @@ local mainLoop = (function()
                                 and not npc:GetAttribute("Dead")
                             then
                                 if currentFloorModel and not State.WideScan then
-                                    if not isPointInFloorXZ(currentFloorModel, npcRoot2.Position) then
+                                    if not floorContains(npcRoot2.Position) then
                                         continue
                                     end
                                 end
@@ -7003,7 +7143,7 @@ local mainLoop = (function()
                             orbitArrived = false
                         end
 
-                        local off = orbitOffset()
+                        local off = orbitOffset(tickOrbitJitter)
                         targetPos = Vector3.new(
                             orbitCenter.X + off.X,
                             rawFocus.Y + off.Y,
@@ -7030,8 +7170,7 @@ local mainLoop = (function()
                         or tweenSpeed()
 
                     do
-                        local mapR = workspace:FindFirstChild("Map")
-                        local dunR = mapR and mapR:FindFirstChild("Dungeon")
+                        local dunR = tickDungeon
                         local lvR = State.LockedLevel
                         local flR = dunR and lvR and dunR:FindFirstChild(tostring(lvR))
                         if flR then
@@ -7066,7 +7205,7 @@ local mainLoop = (function()
                         lastFlyTarget = nil
                         lastFlyDist   = nil
                     else
-                        flyTo(moveCF, flySpeed, bossMode)
+                        flyTo(moveCF, flySpeed, bossMode, tickPathJit)
                     end
                     lastTargetPos   = targetPos
                     lastTargetFocus = flyFocus
@@ -7079,7 +7218,7 @@ local mainLoop = (function()
                 ensureFlyVelocity()
                 if lastTargetPos then
                     pcall(function()
-                        flyTo(faceCFrame(lastTargetPos, lastTargetFocus), tweenSpeed(), bossMode)
+                        flyTo(faceCFrame(lastTargetPos, lastTargetFocus), tickFlySpeed, bossMode, tickPathJit)
                     end)
                 end
                 State.StatusText = T("等待 Boss 下一段血條...", "Waiting for the next boss bar...")
@@ -7148,7 +7287,15 @@ local mainLoop = (function()
                             local totalS = sessS:GetAttribute("TotalEnemies")
                             local deadS = sessS:GetAttribute("DeadEnemies")
                             local enS = workspace:FindFirstChild("Enemies")
-                            local aliveS = enS and #enS:GetChildren() or 0
+                            local aliveS = 0
+                            if enS then
+                                for _, m0 in ipairs(enS:GetChildren()) do
+                                    local h0 = m0:FindFirstChildOfClass("Humanoid")
+                                    if h0 and h0.Health > 0 and not isIgnoredMob(m0) then
+                                        aliveS = aliveS + 1
+                                    end
+                                end
+                            end
                             if totalS and deadS and aliveS == 0 and deadS < totalS
                                 and State.LockedLevel and (tick() - enterRoomTime) > 8 then
                                 State.StuckSince = State.StuckSince or nowS
@@ -7158,9 +7305,17 @@ local mainLoop = (function()
                                     .. T(" 隻，等待 ", ", waiting ") .. string.format("%.0f", spent) .. "s"
                                 if spent >= (tonumber(CONFIG.StuckRestartSec) or 12) then
                                     State.StuckSince = nil
-                                    State.StatusText = T("卡關無法恢復，重新開始...", "Unrecoverable, restarting...")
-                                    pcall(function() AutoHub.endRun() end)
-                                    task.wait(2)
+                                    local exitP = ExitPortal.find(hrp, tonumber(State.LockedLevel), 5000)
+                                    if exitP and tick() - lastDungeonTeleport >= 2 then
+                                        lastDungeonTeleport = tick()
+                                        State.StatusText = T("只剩無法傷害的殘留怪，強制走出口...",
+                                            "Only unhittable leftovers, forcing exit...")
+                                        pcall(function() ExitPortal.touch(exitP, hrp) end)
+                                    else
+                                        State.StatusText = T("卡關無法恢復，重新開始...", "Unrecoverable, restarting...")
+                                        pcall(function() AutoHub.endRun() end)
+                                        task.wait(2)
+                                    end
                                 end
                             else
                                 State.StuckSince = nil
@@ -7176,17 +7331,50 @@ local mainLoop = (function()
                 else
                     if not dungeonTeleporting then
 
+                        local lvNum = tonumber(State.LockedLevel) or 0
+                        local finalLv = (lvNum == tonumber(CONFIG.FinalDungeonLevel or 20))
+                            or (lvNum == tonumber(CONFIG.FinalDungeonLevel2 or 100))
+                        if finalLv then
+                            if not State.FinalSawEnemy and State.AnyAliveEnemy() then
+                                State.FinalSawEnemy = true
+                            end
+                        else
+                            State.FinalSawEnemy = nil
+                        end
+                        local remReady = false
+                        pcall(function()
+                            local rhR = AutoHub.resolveRemote()
+                            if rhR then
+                                remReady = (type(rhR:GetAttribute("Timer")) == "number")
+                            end
+                        end)
+                        local mobsGone = (State.FinalSawEnemy == true) and not State.AnyAliveEnemy()
+                        if Config.AutoReturnToHub and finalLv and (mobsGone or remReady)
+                            and tick() - lastDungeonTeleport >= 2 then
+                            lastDungeonTeleport = tick()
+                            local okR = AutoHub.endRun()
+                            local timerTxt = ""
+                            pcall(function()
+                                local rhR = AutoHub.resolveRemote()
+                                if rhR then
+                                    local tv = rhR:GetAttribute("Timer")
+                                    if type(tv) == "number" then
+                                        timerTxt = " (Timer " .. tostring(math.floor(tv)) .. "s)"
+                                    end
+                                end
+                            end)
+                            State.StatusText = T("最後一關打完，返回大廳...", "Final floor cleared, returning to hub...")
+                                .. " " .. T("已送", "sent") .. " "
+                                .. tostring((AutoHub.state and AutoHub.state.finalAttempts) or 0)
+                                .. T(" 次", "x") .. timerTxt
+                                .. (okR and "" or (" [" .. T("等 ReturnToHub", "wait ReturnToHub") .. "]"))
+                        else
                         local targetExit = ExitPortal.find(
                             hrp,
-                            tonumber(State.LockedLevel),
+                            lvNum,
                             (State.LockedLevel == 15) and 2500 or 1200
                         )
                         if targetExit and tick() - lastDungeonTeleport >= 2 then
-                            if Config.AutoReturnToHub and State.LockedLevel == (CONFIG.FinalDungeonLevel or 20) then
-                                lastDungeonTeleport = tick()
-                                AutoHub.endRun()
-                                State.StatusText = T("最後一關打完，返回大廳...", "Final floor cleared, returning to hub...")
-                            else
                                 dungeonTeleporting = true
                                 lastDungeonTeleport = tick()
                                 local exitLevel = State.LockedLevel
@@ -7207,7 +7395,6 @@ local mainLoop = (function()
                                         dungeonTeleporting = false
                                     end
                                 end))
-                            end
                         else
 
                             ensureFlyVelocity()
@@ -7216,6 +7403,7 @@ local mainLoop = (function()
                             else
                                 State.StatusText = State.LockedLevel == 15 and T("第15關Boss打完，擴大搜尋出口中...", "Floor 15 boss cleared, expanding exit search...") or T("尋找出口中...", "Searching for exit...")
                             end
+                        end
                         end
                     end
                 end
@@ -7232,6 +7420,11 @@ local mainLoop = (function()
             elseif autoStartFlying then
                 State.StatusText = T("飛往開始點...", "Flying to start pad...")
             else
+                if not State.AutoFarm and not followingPlayerNow and not autoStartFlying
+                    and not State._offRestored then
+                    State._offRestored = true
+                    pcall(restoreCharacterPhysics)
+                end
                 pcall(function()
                     local flyBv = hrp:FindFirstChild("FlyVelocity")
                     if flyBv then flyBv:Destroy() end
@@ -7242,9 +7435,8 @@ local mainLoop = (function()
         end
         do
 
-            local m0 = workspace:FindFirstChild("Map")
-            local inDungeonNow = (m0 and m0:FindFirstChild("Dungeon")) ~= nil
-            statusLabel:SetTitle(
+            local inDungeonNow = tickDungeon ~= nil
+            setStatusTitle(
                 followingPlayerNow
                     and (T("跟隨玩家 | 狀態：", "Following | Status: ") .. tostring(State.StatusText))
                     or ((not inDungeonNow)
@@ -7262,17 +7454,20 @@ task.spawn((function()
     local lastChar = nil
     while scriptRunning do
         task.wait(0.25)
-        local want = (CONFIG.NoClip ~= false) and (State.AutoFarm or Config.AutoStartDungeon)
+        local want = (CONFIG.NoClip ~= false) and (State.AutoFarm or (Config.AutoStartDungeon and autoStartFlying))
         if want then
-            if not steppedCanCollideConn then startSteppedCanCollide() end
+            if not State._steppedActive then startSteppedCanCollide() end
             local ch = player.Character
             if ch and ch ~= lastChar then
                 lastChar = ch
                 steppedCharCache = nil
                 steppedCacheTime = 0
             end
-        elseif steppedCanCollideConn then
+        elseif State._steppedActive then
             stopSteppedCanCollide()
+            pcall(function()
+                State._restoreCharCollide(player and player.Character)
+            end)
         end
     end
 end))
