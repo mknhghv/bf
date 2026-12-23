@@ -1,9 +1,13 @@
 do
-    local alreadyRunning = getgenv().DungeonScriptLoaded == true
-    if not alreadyRunning then
-        local oldUiExists = false
+    local genv = getgenv()
+    local prev = genv.DungeonHubRun
+    local now = os.time()
+    local function findOldUi()
+        local found = nil
         local function checkUi(parent)
-            if parent and parent:FindFirstChild("DungeonHubUI") then oldUiExists = true end
+            if not found and parent then
+                found = parent:FindFirstChild("DungeonHubUI")
+            end
         end
         pcall(function()
             if typeof(gethui) == "function" then checkUi(gethui()) end
@@ -13,9 +17,20 @@ do
             local localPlayer = game:GetService("Players").LocalPlayer
             checkUi(localPlayer and localPlayer:FindFirstChildOfClass("PlayerGui"))
         end)
-        alreadyRunning = oldUiExists
+        return found
     end
-    if alreadyRunning then
+    local refuse = false
+    if type(prev) == "table" and prev.jobId == game.JobId then
+        if now - (prev.heartbeat or 0) <= 20 then
+            refuse = true
+        else
+            local oldUi = findOldUi()
+            if oldUi then pcall(function() oldUi:Destroy() end) end
+        end
+    elseif genv.DungeonScriptLoaded == true and findOldUi() then
+        refuse = true
+    end
+    if refuse then
         game:GetService("StarterGui"):SetCore("SendNotification", {
             Title = "提示 hint",
             Text = "腳本已在運行中，請勿重複執行！ The script is already running; please do not execute it again!",
@@ -23,8 +38,9 @@ do
         })
         return
     end
+    genv.DungeonHubRun = { jobId = game.JobId, heartbeat = now }
+    genv.DungeonScriptLoaded = true
 end
-getgenv().DungeonScriptLoaded = true
 repeat
     task.wait(0.1)
 until game:IsLoaded() and game.Players.LocalPlayer
@@ -42,6 +58,7 @@ else
     })
     warn("不支援此 PlaceID This PlaceID is not supported.: " .. tostring(game.PlaceId))
     getgenv().DungeonScriptLoaded = nil
+    getgenv().DungeonHubRun = nil
     return
 end
 local TweenService = game:GetService("TweenService")
@@ -172,7 +189,6 @@ local CONFIG = {
     BringPileLiftY = 0,
     BringRestoreCollideOnLock = true,
     BringPassWall = false,
-    BringClampPileY = true,
     BringFallRescueY = 40,
     BringYBand     = 450,
     BringYFlat     = 200,
@@ -927,6 +943,20 @@ State._flyBob = function(phase)
     local spd = CONFIG.CombatOrbitYSpeed or 2.0
     return math.sin((now - t0) * spd + phase) * amp
 end
+State._flyBob3 = function()
+    local now = os.clock()
+    local t0 = State.FlyBobT0
+    if not t0 then
+        t0 = now
+        State.FlyBobT0 = t0
+    end
+    local amp = CONFIG.CombatOrbitYBob or 2.0
+    local spd = CONFIG.CombatOrbitYSpeed or 2.0
+    local base = (now - t0) * spd
+    return math.sin(base + math.pi / 3) * amp,
+        math.sin(base) * amp,
+        math.sin(base + math.pi * 2 / 3) * amp
+end
 State.flyYBob = function() return State._flyBob(0) end
 State.flyXBob = function() return State._flyBob(math.pi / 3) end
 State.flyZBob = function() return State._flyBob(math.pi * 2 / 3) end
@@ -1355,42 +1385,89 @@ State.AnyAliveEnemy = function()
     end
     return false
 end
-local fastAttackLoop = (function()
-    LPH_ATTRIBUTES(VM(NONE))
+do
     local cfgAt = -math.huge
     local cfgAttackRange, cfgStallWindow, cfgStallNearDist = 380, 4, 120
-    while scriptRunning do
-        if (Config.FastAttackDelay or 0) > 0 then
-            task.wait(Config.FastAttackDelay)
-        else
-            local delta = tick() - lastAttackTime
-            if delta < 0.033 then
-                task.wait(0.033 - delta)
-            else
-                task.wait()
-            end
+    local top = {}
+    local folders = {}
+    local busy = false
+    local headMob, headPart = nil, nil
+    local selfChar, selfHrp, selfHum = nil, nil, nil
+    local selfStun, selfBusy, selfTool = nil, nil, nil
+    local snapCache = setmetatable({}, { __mode = "k" })
+    local function folderKids(folder)
+        local now = os.clock()
+        local e = snapCache[folder]
+        if e and now - e[1] < 0.05 then return e[2] end
+        local kids = folder:GetChildren()
+        snapCache[folder] = { now, kids }
+        return kids
+    end
+    local seedCache, seedAt, seedRefreshing = nil, -math.huge, false
+    local function getSeed()
+        local now = os.clock()
+        if seedCache ~= nil and now - seedAt < 1 then
+            return seedCache
         end
-        if isTyping() then continue end
-        if not State.AutoFarm and not Config.FastAttackPlayer then continue end
+        if not seedRefreshing then
+            seedRefreshing = true
+            task.spawn(function()
+                local ok, seed = pcall(function() return Net.seed:InvokeServer() end)
+                if ok and type(seed) == "number" then
+                    seedCache = seed
+                    seedAt = os.clock()
+                end
+                seedRefreshing = false
+            end)
+        end
+        return seedCache
+    end
+    local function attackOnce()
+        LPH_ATTRIBUTES(VM(NONE))
+        if isTyping() then return end
+        if not State.AutoFarm and not Config.FastAttackPlayer then return end
         if Config.OneShotEnabled and BossFloors.IsBoss(State.LockedLevel)
             and not bossM1GraceActive()
-            and not (State.OSFallbackUntil and tick() < State.OSFallbackUntil) then continue end
+            and not (State.OSFallbackUntil and tick() < State.OSFallbackUntil) then return end
         local Character = player.Character
-        local myHrp = Character and Character:FindFirstChild('HumanoidRootPart')
-        if not Character or not myHrp then continue end
-        local hum = Character:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then continue end
-        local stunObj = Character:FindFirstChild("Stun")
-        if stunObj and (tonumber(stunObj.Value) or 0) > 0 then continue end
-        local busyObj = Character:FindFirstChild("Busy")
-        if busyObj and busyObj.Value then continue end
-        local Tool = Character:FindFirstChildOfClass('Tool')
+        if Character ~= selfChar then
+            selfChar = Character
+            selfHrp = Character and Character:FindFirstChild('HumanoidRootPart') or nil
+            selfHum = Character and Character:FindFirstChildOfClass("Humanoid") or nil
+            selfStun, selfBusy, selfTool = nil, nil, nil
+        end
+        local myHrp = selfHrp
+        if myHrp and myHrp.Parent ~= Character then
+            myHrp = Character:FindFirstChild('HumanoidRootPart')
+            selfHrp = myHrp
+        end
+        if not Character or not myHrp then return end
+        local hum = selfHum
+        if hum and hum.Parent ~= Character then
+            hum = Character:FindFirstChildOfClass("Humanoid")
+            selfHum = hum
+        end
+        if not hum or hum.Health <= 0 then return end
+        if not selfStun or selfStun.Parent ~= Character then
+            selfStun = Character:FindFirstChild("Stun")
+        end
+        local stunObj = selfStun
+        if stunObj and (tonumber(stunObj.Value) or 0) > 0 then return end
+        if not selfBusy or selfBusy.Parent ~= Character then
+            selfBusy = Character:FindFirstChild("Busy")
+        end
+        local busyObj = selfBusy
+        if busyObj and busyObj.Value then return end
+        if not selfTool or selfTool.Parent ~= Character then
+            selfTool = Character:FindFirstChildOfClass('Tool')
+        end
+        local Tool = selfTool
         if Tool and Config.AttackMode ~= "bypass" then
             local isChop = string.find(string.lower(Tool.Name), "chop") ~= nil
             local wt = Tool:GetAttribute('WeaponType')
             if wt ~= nil and wt ~= 'Melee' and wt ~= 'Sword' and not isChop
                 and not (wt == 'Demon Fruit' and (Tool.Name == "Light-Light" or Tool.Name == "Ice-Ice")) then
-                continue
+                return
             end
         end
         local nowCfg = os.clock()
@@ -1400,18 +1477,15 @@ local fastAttackLoop = (function()
             cfgStallWindow = tonumber(CONFIG.StallSkipSec) or 4
             cfgStallNearDist = tonumber(CONFIG.StallNearDist) or 120
         end
-        local attackRange = cfgAttackRange
-        local range2 = attackRange * attackRange
+        local range2 = cfgAttackRange * cfgAttackRange
         local myPos = myHrp.Position
         local minHp = Config.HealthMobThreshold or 0
         local nowStall = tick()
-        local stallWindow = cfgStallWindow
-        local stallNearDist = cfgStallNearDist
-        local stallNear2 = stallNearDist * stallNearDist
+        local stallNear2 = cfgStallNearDist * cfgStallNearDist
         local stallHp = State.StallHp
         local stallAt = State.StallAt
-        local scan = {}
-        local folders = {}
+        table.clear(top)
+        table.clear(folders)
         if State.AutoFarm then
             local enemiesDir = State.EnemiesDir
             if not (enemiesDir and enemiesDir.Parent == workspace) then
@@ -1424,11 +1498,12 @@ local fastAttackLoop = (function()
         end
         for _, Mobs in ipairs(folders) do
             if not Mobs then continue end
-            for _, Mob in ipairs(Mobs:GetChildren()) do
+            for _, Mob in ipairs(folderKids(Mobs)) do
                 if Mob == Character or not Mob:IsA("Model") or isIgnoredMob(Mob) then continue end
-                local mobHrp = Mob:FindFirstChild('HumanoidRootPart')
-                local mobHum = Mob:FindFirstChild('Humanoid')
-                if mobHrp and mobHum and mobHum.Health > minHp then
+                local info = State._getMobInfo(Mob)
+                local mobHrp = (not info.hrpIsPrimary) and info.hrp or nil
+                local mobHum = info.hum
+                if mobHrp and mobHum and mobHum.Name == 'Humanoid' and mobHum.Health > minHp then
                     local dx = mobHrp.Position.X - myPos.X
                     local dy = mobHrp.Position.Y - myPos.Y
                     local dz = mobHrp.Position.Z - myPos.Z
@@ -1438,100 +1513,127 @@ local fastAttackLoop = (function()
                         if stallHp[Mob] ~= hpNow then
                             stallHp[Mob] = hpNow
                             stallAt[Mob] = nowStall
-                        elseif nowStall - (stallAt[Mob] or nowStall) > stallWindow then
+                        elseif nowStall - (stallAt[Mob] or nowStall) > cfgStallWindow then
                             continue
                         end
                     end
                     if d2 <= range2 then
-                        scan[#scan + 1] = { Mob, mobHrp, d2 }
+                        if #top < 10 then
+                            local i = #top + 1
+                            top[i] = { Mob, mobHrp, d2 }
+                            while i > 1 and top[i - 1][3] > d2 do
+                                top[i], top[i - 1] = top[i - 1], top[i]
+                                i = i - 1
+                            end
+                        elseif d2 < top[10][3] then
+                            local i = 10
+                            top[i] = { Mob, mobHrp, d2 }
+                            while i > 1 and top[i - 1][3] > d2 do
+                                top[i], top[i - 1] = top[i - 1], top[i]
+                                i = i - 1
+                            end
+                        end
                     end
                 end
             end
         end
-        if #scan == 0 then continue end
-        table.sort(scan, function(a, b) return a[3] < b[3] end)
+        if #top == 0 then return end
         local BladeHits = {}
-        local hitCount = math.min(#scan, 30)
-        for i = 1, hitCount do
-            BladeHits[i] = { scan[i][1], scan[i][2] }
+        for i = 1, #top do
+            BladeHits[i] = { top[i][1], top[i][2] }
         end
-        do
-                local _Head = BladeHits[1][1]:FindFirstChild('Head') or BladeHits[1][2]
-                if _Head then
-                    lastAttackTime = tick()
-                    local randRemote, randId = nil, nil
-                    if Config.AttackMode == "bypass" then
-                        randRemote, randId = State.pickRemote()
+        local firstMob = BladeHits[1][1]
+        local _Head
+        if headMob == firstMob and headPart and headPart.Parent then
+            _Head = headPart
+        else
+            _Head = firstMob:FindFirstChild('Head') or BladeHits[1][2]
+            headMob = firstMob
+            headPart = _Head
+        end
+        if not _Head then return end
+        lastAttackTime = tick()
+        local randRemote, randId = nil, nil
+        if Config.AttackMode == "bypass" then
+            randRemote, randId = State.pickRemote()
+        end
+        local bypassOnly = (Config.AttackMode == "bypass")
+            and randRemote ~= nil and randId ~= nil
+        local sessionToken = generateRegisterHitToken()
+        if bypassOnly then
+            local reps = Config.DoubleAttack and 2 or 1
+            local netLib = State.NetLib
+            if type(netLib) ~= "table" then
+                pcall(function() netLib = require(Net) end)
+                State.NetLib = netLib
+            end
+            local seed = getSeed()
+            for _ = 1, reps do
+                pcall(function()
+                    local rR, rI = State.pickRemote()
+                    if not rR then rR, rI = randRemote, randId end
+                    RegisterAttack:FireServer(0.1)
+                    if netLib and netLib.RemoteEvent then
+                        netLib:RemoteEvent('RegisterHit', true)
                     end
-                    local bypassOnly = (Config.AttackMode == "bypass")
-                        and randRemote ~= nil and randId ~= nil
-                    local sessionToken = generateRegisterHitToken()
-                    if bypassOnly then
-                        local reps = Config.DoubleAttack and 2 or 1
-                        local netLib = State.NetLib
-                        if type(netLib) ~= "table" then
-                            pcall(function() netLib = require(Net) end)
-                            State.NetLib = netLib
-                        end
-                        for _ = 1, reps do
-                            pcall(function()
-                                local rR, rI = State.pickRemote()
-                                if not rR then rR, rI = randRemote, randId end
-                                RegisterAttack:FireServer(0.1)
-                                if netLib and netLib.RemoteEvent then
-                                    netLib:RemoteEvent('RegisterHit', true)
-                                end
-                                RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
-                                cloneref(rR):FireServer(
-                                    string.gsub('RE/RegisterHit', '.', function(p)
-                                        return string.char(bit32.bxor(string.byte(p), math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1))
-                                    end),
-                                    bit32.bxor(rI + 909090, Net.seed:InvokeServer() * 2),
-                                    _Head, BladeHits
-                                )
-                            end)
-                        end
-                        if State.AutoFarm and LeftClickRemote then
-                            pcall(function()
-                                LeftClickRemote:FireServer(_Head.Position)
-                            end)
-                        end
-                        if Config.RemoveAnimationFast and CancelEquipAnim then
-                            pcall(function() CancelEquipAnim:FireServer() end)
-                        end
-                    else
+                    RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
+                    if seed ~= nil then
+                        cloneref(rR):FireServer(
+                            string.gsub('RE/RegisterHit', '.', function(p)
+                                return string.char(bit32.bxor(string.byte(p), math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1))
+                            end),
+                            bit32.bxor(rI + 909090, seed * 2),
+                            _Head, BladeHits
+                        )
+                    end
+                end)
+            end
+            if State.AutoFarm and LeftClickRemote then
+                pcall(function()
+                    LeftClickRemote:FireServer(_Head.Position)
+                end)
+            end
+            if Config.RemoveAnimationFast and CancelEquipAnim then
+                pcall(function() CancelEquipAnim:FireServer() end)
+            end
+        else
+            pcall(function()
+                RegisterAttack:FireServer(0.1)
+                RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
+            end)
+            if State.AutoFarm and LeftClickRemote then
+                pcall(function()
+                    LeftClickRemote:FireServer(_Head.Position)
+                end)
+            end
+            if Config.RemoveAnimationFast and CancelEquipAnim then
+                pcall(function() CancelEquipAnim:FireServer() end)
+            end
+            if Config.DoubleAttack then
+                pcall(function()
+                    RegisterAttack:FireServer(0.1)
+                    RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
+                end)
+                if State.AutoFarm and LeftClickRemote then
                     pcall(function()
-                        RegisterAttack:FireServer(0.1)
-                        RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
+                        LeftClickRemote:FireServer(_Head.Position)
                     end)
-                    if State.AutoFarm and LeftClickRemote then
-                        pcall(function()
-                            LeftClickRemote:FireServer(_Head.Position)
-                        end)
-                    end
-                    if Config.RemoveAnimationFast and CancelEquipAnim then
-                        pcall(function() CancelEquipAnim:FireServer() end)
-                    end
-                    if Config.DoubleAttack then
-                        pcall(function()
-                            RegisterAttack:FireServer(0.1)
-                            RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
-                        end)
-                        if State.AutoFarm and LeftClickRemote then
-                            pcall(function()
-                                LeftClickRemote:FireServer(_Head.Position)
-                            end)
-                        end
-                        if Config.RemoveAnimationFast and CancelEquipAnim then
-                            pcall(function() CancelEquipAnim:FireServer() end)
-                        end
-                    end
-                    end
                 end
+                if Config.RemoveAnimationFast and CancelEquipAnim then
+                    pcall(function() CancelEquipAnim:FireServer() end)
+                end
+            end
         end
     end
-end)
-task.spawn(fastAttackLoop)
+    addConnection(RunService.Heartbeat:Connect(function()
+        if not scriptRunning or busy then return end
+        local interval = (Config.FastAttackDelay or 0) > 0 and Config.FastAttackDelay or 0.016
+        if tick() - lastAttackTime < interval then return end
+        busy = true
+        pcall(attackOnce)
+        busy = false
+    end))
+end
 if State.AutoFarm then
     enableQuantumAttack()
 end
@@ -1709,6 +1811,18 @@ local mobModels = (function(folder)
     walk(folder, 0)
     return out
 end)
+do
+    local rawMobModels = mobModels
+    local modelsCache = setmetatable({}, { __mode = "k" })
+    mobModels = function(folder)
+        local now = os.clock()
+        local e = modelsCache[folder]
+        if e and now - e[1] < 0.05 then return e[2] end
+        local out = rawMobModels(folder)
+        modelsCache[folder] = { now, out }
+        return out
+    end
+end
 -- [A4] Cache workspace direct-child folder lookups (getLiveMobs runs every 0.08s
 --      and used to do 3 string-based FindFirstChild calls each time).
 local _mobFolderCache = { at = 0, enemies = nil, boss = nil, chars = nil }
@@ -1725,14 +1839,15 @@ local function getMobFolders()
     return e, b, c
 end
 
-local getLiveMobs = (function(myPos, range)
+local getLiveMobs = (function(myPos, range, buffer)
     LPH_ATTRIBUTES(VM(NONE))
     local folders = {}
     local enemies, boss, chars = getMobFolders()
     if enemies then folders[#folders + 1] = enemies end
     if boss then folders[#folders + 1] = boss end
     if chars and CONFIG.BringScanCharacters ~= false then folders[#folders + 1] = chars end
-    local list = {}
+    local list = buffer or {}
+    local n = 0
     local rangeSq = range * range
     for _, folder in ipairs(folders) do
         if folder then
@@ -1746,13 +1861,20 @@ local getLiveMobs = (function(myPos, range)
                         local dxzSq = dx * dx + dz * dz
                         local dy  = math.abs(p.Y - myPos.Y)
                         if dxzSq == dxzSq and dxzSq <= rangeSq and dy <= 1200 then
-                            table.insert(list, { mob = mob, hrp = mobHRP, dist = math.sqrt(dxzSq) })
+                            n += 1
+                            local entry = list[n]
+                            if entry then
+                                entry.mob, entry.hrp, entry.dist = mob, mobHRP, math.sqrt(dxzSq)
+                            else
+                                list[n] = { mob = mob, hrp = mobHRP, dist = math.sqrt(dxzSq) }
+                            end
                         end
                     end
                 end
             end
         end
     end
+    for i = #list, n + 1, -1 do list[i] = nil end
     table.sort(list, function(a, b) return a.dist < b.dist end)
     return list
 end)
@@ -1867,6 +1989,7 @@ local bringMonsterLoop = (function()
         local floorChangePauseUntil = 0
         local holdEmptySince        = nil
         local mobCache, mobCacheAt  = nil, 0
+        local mobBuffer = {}
         local ownerClaimAt          = 0
         local simRadiusAt           = 0
         local fallbackAt            = 0
@@ -1995,7 +2118,6 @@ local bringMonsterLoop = (function()
                     local rx = center.X + (math.random() * 2 - 1) * 4
                     local rz = center.Z + (math.random() * 2 - 1) * 4
                     local ry = pileY
-                    if fyR ~= nil and ry < fyR then ry = fyR + 3 end
                     pcall(function()
                         mhrp.CFrame = CFrame.new(Vector3.new(rx, ry, rz))
                         mhrp.AssemblyLinearVelocity = Vector3.zero
@@ -2033,9 +2155,6 @@ local bringMonsterLoop = (function()
                 if math.abs(dyL) > 1 and (math.abs(dyL) <= 600 or belowL) then
                     lockPos = Vector3.new(lockPos.X, lockPos.Y + dyL * 0.15, lockPos.Z)
                 end
-                if fyL ~= nil and lockPos.Y < fyL then
-                    lockPos = Vector3.new(lockPos.X, fyL, lockPos.Z)
-                end
                 if lockPos then bringLockPos[mob] = lockPos end
                 destPos = lockPos
             else
@@ -2050,7 +2169,6 @@ local bringMonsterLoop = (function()
                     local dy0 = pileY - pos.Y
                     if math.abs(dy0) <= Y_FLAT or belowA then ty = pileY end
                 end
-                if fyA ~= nil and ty < fyA then ty = pileY end
                 destPos = Vector3.new(slot.X, ty, slot.Z)
                 targetPos = destPos
             end
@@ -2325,7 +2443,7 @@ local bringMonsterLoop = (function()
                     local scanRange = tonumber(Config.BringMonsterRange) or 0
                     if scanRange <= 0 then scanRange = math.huge end
                     if not mobCache or now - mobCacheAt >= SCAN_EVERY then
-                        mobCache   = getLiveMobs(myPos, scanRange)
+                        mobCache   = getLiveMobs(myPos, scanRange, mobBuffer)
 
                         do
                             local mapObj0 = workspace:FindFirstChild("Map")
@@ -2503,10 +2621,6 @@ local bringMonsterLoop = (function()
                     if not bringAnchorMob then
 
                         pileY = myPos.Y - (tonumber(CONFIG.AboveMonsterOffset) or 4)
-                    end
-                    local fyP = State.FloorY
-                    if fyP ~= nil and CONFIG.BringClampPileY ~= false and pileY < fyP then
-                        pileY = fyP
                     end
                     local liftY = tonumber(CONFIG.BringPileLiftY) or 0
                     if liftY ~= 0 then pileY = pileY + liftY end
@@ -2732,6 +2846,7 @@ local fruitM1Loop = (function()
     LPH_ATTRIBUTES(VM(NONE))
     local m1Rotate    = 0
     local m1ListCache      = {}
+    local m1Buffer         = {}
     local m1ListTime       = 0
     local M1_SCAN_INTERVAL = 0.1
     while scriptRunning do
@@ -2771,7 +2886,7 @@ local fruitM1Loop = (function()
         local nowScan = os.clock()
         if nowScan - m1ListTime >= M1_SCAN_INTERVAL then
             m1ListTime = nowScan
-            m1ListCache = getLiveMobs(myPos, attackRange)
+            m1ListCache = getLiveMobs(myPos, attackRange, m1Buffer)
             if Config.FastAttackPlayer then
                 local chars = workspace:FindFirstChild("Characters")
                 if chars then
@@ -4005,15 +4120,26 @@ local followSelectedPlayerLoop = (function()
 
     local lastSeenLevel = nil
     local followPauseUntil = 0
+    local followWait = 0.03
+    local wasFollowing = false
+    local function stopFollowTween()
+        if wasFollowing then
+            wasFollowing = false
+            pcall(stopFly)
+        end
+    end
     while scriptRunning do
-        task.wait(0.03)
+        task.wait(followWait)
         if not isFollowingAnotherPlayer() then
+            followWait = 0.25
             followingPlayerNow = false
+            stopFollowTween()
             local r0 = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
             local bp0 = r0 and r0:FindFirstChild("FollowBodyPos")
             if bp0 then pcall(function() bp0:Destroy() end) end
             continue
         end
+        followWait = 0.03
         local targetPlayer = Players:FindFirstChild(Config.FollowPlayerName)
         local targetChar = targetPlayer and targetPlayer.Character
         local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
@@ -4022,6 +4148,7 @@ local followSelectedPlayerLoop = (function()
         local root = localChar and localChar:FindFirstChild("HumanoidRootPart")
         if not localHum or localHum.Health <= 0 or not targetRoot or not root then
             followingPlayerNow = false
+            stopFollowTween()
             continue
         end
 
@@ -4034,6 +4161,7 @@ local followSelectedPlayerLoop = (function()
         end
         if os.clock() < followPauseUntil then
             followingPlayerNow = false
+            stopFollowTween()
             continue
         end
 
@@ -4054,55 +4182,56 @@ local followSelectedPlayerLoop = (function()
         end
         if not sameLevel then
             followingPlayerNow = false
+            stopFollowTween()
             local rX = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
             local fvX = rX and rX:FindFirstChild("FlyVelocity")
             if fvX then pcall(function() fvX.Velocity = Vector3.new(0, 0, 0) end) end
             continue
         end
         followingPlayerNow = true
+        wasFollowing = true
 
-        local delta = targetRoot.Position - root.Position
-        local dist = delta.Magnitude
-        if dist > 120 then
-
-            root.CFrame = targetRoot.CFrame
-            pcall(function()
-                root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-            end)
+        local dist = (targetRoot.Position - root.Position).Magnitude
+        if dist > 2 then
+            local flyBv = root:FindFirstChild("FlyVelocity")
+            if flyBv then pcall(function() flyBv:Destroy() end) end
+            local followCap = 250
+            local efF = workspace:FindFirstChild("Enemies")
+            if efF ~= nil and #efF:GetChildren() > 0 then
+                followCap = tweenSpeed()
+            end
+            flyTo(targetRoot.CFrame, followCap)
         else
             ensureFlyVelocity()
             local flyBv = root:FindFirstChild("FlyVelocity")
             if flyBv then
-                if dist > 2 then
-
-                    local followCap = 250
-                    local efF = workspace:FindFirstChild("Enemies")
-                    if efF ~= nil and #efF:GetChildren() > 0 then
-                        followCap = tweenSpeed()
-                    end
-                    local speed = math.min(dist * 6, followCap)
-                    flyBv.Velocity = delta.Unit * speed
-                else
-
-                    flyBv.Velocity = Vector3.new(0, 0, 0)
-                end
+                flyBv.Velocity = Vector3.new(0, 0, 0)
             end
         end
     end
 end)
 task.spawn(followSelectedPlayerLoop)
-local queue_on_teleport = queue_on_teleport or (syn and syn.queue_on_teleport) or queueonteleport
+local queue_on_teleport = queue_on_teleport or queueonteleport
+    or (syn and syn.queue_on_teleport)
+    or (fluxus and fluxus.queue_on_teleport)
 local autoExecSupported = (queue_on_teleport ~= nil)
     and type(writefile) == "function" and type(isfile) == "function"
-    and type(readfile) == "function" and type(delfile) == "function"
-    and type(makefolder) == "function" and type(isfolder) == "function"
+    and type(readfile) == "function"
 local AUTO_EXEC_FOLDER = FOLDER
 local AUTO_EXEC_FILE = AUTO_EXEC_FOLDER .. "/AutoDungeon.file"
 local AUTO_EXEC_URL = "https://raw.githubusercontent.com/mknhghv/bf/refs/heads/main/Dungeon"
-local AutoExecLoader = 'if isfile("' .. AUTO_EXEC_FILE .. '") then\n'
-    .. '    if readfile("' .. AUTO_EXEC_FILE .. '") == "true" then\n'
-    .. '        getgenv().DungeonScriptLoaded = nil\n'
-    .. '        loadstring(game:HttpGet("' .. AUTO_EXEC_URL .. '"))()\n'
+local AutoExecLoader = 'if getgenv().DungeonHubLoaderJobId == game.JobId then return end\n'
+    .. 'getgenv().DungeonHubLoaderJobId = game.JobId\n'
+    .. 'repeat task.wait() until game:IsLoaded()\n'
+    .. 'local okF, enabled = pcall(function() return isfile("' .. AUTO_EXEC_FILE .. '") and readfile("' .. AUTO_EXEC_FILE .. '") == "true" end)\n'
+    .. 'if okF and enabled then\n'
+    .. '    for i = 1, 3 do\n'
+    .. '        local ok, src = pcall(function() return game:HttpGet("' .. AUTO_EXEC_URL .. '") end)\n'
+    .. '        if ok and src and #src > 0 then\n'
+    .. '            local fn = loadstring(src)\n'
+    .. '            if fn then fn() break end\n'
+    .. '        end\n'
+    .. '        task.wait(2)\n'
     .. '    end\n'
     .. 'end'
 local _autoExecQueued = false
@@ -4110,15 +4239,21 @@ local function autoExecSetFile(state)
     if not autoExecSupported then return false end
     return pcall(function()
         if state then
-            if not isfolder(AUTO_EXEC_FOLDER) then makefolder(AUTO_EXEC_FOLDER) end
+            if type(isfolder) == "function" and type(makefolder) == "function"
+                and not isfolder(AUTO_EXEC_FOLDER) then
+                makefolder(AUTO_EXEC_FOLDER)
+            end
             writefile(AUTO_EXEC_FILE, "true")
             if not _autoExecQueued then
                 _autoExecQueued = true
                 queue_on_teleport(AutoExecLoader)
             end
         else
-            _autoExecQueued = false
-            if isfile(AUTO_EXEC_FILE) then delfile(AUTO_EXEC_FILE) end
+            if type(delfile) == "function" and isfile(AUTO_EXEC_FILE) then
+                delfile(AUTO_EXEC_FILE)
+            else
+                writefile(AUTO_EXEC_FILE, "false")
+            end
         end
     end)
 end
@@ -5126,7 +5261,12 @@ task.spawn((function()
             end
         end
         end
-        task.wait()
+        if #flowItems == 0 then
+            task.wait(0.25)
+        else
+            local remain = flowMinDt - (os.clock() - lastFlowAt)
+            task.wait(remain > 0.01 and remain or 0.01)
+        end
     end
 end))
 local uiConnections = {}
@@ -5166,6 +5306,7 @@ local stopAllFeatures = (function()
         getgenv().cardStateWatchTask = nil
     end
     getgenv().DungeonScriptLoaded = nil
+    getgenv().DungeonHubRun = nil
 end)
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "DungeonHubUI"
@@ -6439,6 +6580,7 @@ if not uiOk or not statusLabel then
         })
     end)
     getgenv().DungeonScriptLoaded = nil
+    getgenv().DungeonHubRun = nil
     return
 end
 local mainLoop = (function()
@@ -6502,10 +6644,12 @@ local mainLoop = (function()
             jy = (math.random() * 2 - 1) * jit
             jz = (math.random() * 2 - 1) * jit
         end
+        local bobX, bobY, bobZ = 0, 0, 0
+        if bob then bobX, bobY, bobZ = State._flyBob3() end
         return Vector3.new(
-            math.cos(orbitAngle) * ORBIT_RADIUS + (bob and State.flyXBob() or 0) + jx,
-            getAboveMonsterOffset()              + (bob and State.flyYBob() or 0) + jy,
-            math.sin(orbitAngle) * ORBIT_RADIUS + (bob and State.flyZBob() or 0) + jz
+            math.cos(orbitAngle) * ORBIT_RADIUS + bobX + jx,
+            getAboveMonsterOffset()              + bobY + jy,
+            math.sin(orbitAngle) * ORBIT_RADIUS + bobZ + jz
         )
     end
     local stallTrack = { target = nil, lastHp = 0, lastChange = 0 }
@@ -7472,3 +7616,10 @@ task.spawn((function()
     end
 end))
 task.spawn(mainLoop)
+task.spawn(function()
+    while scriptRunning do
+        local run = getgenv().DungeonHubRun
+        if run then run.heartbeat = os.time() end
+        task.wait(5)
+    end
+end)
